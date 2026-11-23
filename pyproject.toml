@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "herdr-cocla"
+version = "0.1.0"
+description = "Delegate Codex work to an ordinary interactive Claude Code session in herdr-core"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+authors = [{name = "herdr-cocla contributors"}]
+keywords = ["herdr", "claude-code", "codex", "agent-orchestration"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+
+[project.scripts]
+herdr-cocla = "herdr_cocla.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
