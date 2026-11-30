@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Delegate Codex work to an ordinary interactive Claude Code session in herdr-core"
 readme = "README.md"
 requires-python = ">=3.11"
+dependencies = ["watchdog>=6,<7"]
 license = {text = "Apache-2.0"}
 authors = [{name = "herdr-cocla contributors"}]
 keywords = ["herdr", "claude-code", "codex", "agent-orchestration"]

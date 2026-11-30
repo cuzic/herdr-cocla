@@ -14,6 +14,19 @@ from typing import Iterator
 from .errors import CoclaError
 
 
+def process_instance(pid: int) -> str | None:
+    """Return Linux's boot-scoped process start identifier when /proc is visible."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        stat = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat.rsplit(")", 1)[1].split()
+        if fields[0] != "Z":
+            return f"{boot}:{fields[19]}"
+    except (OSError, IndexError, UnicodeError):
+        pass
+    return None
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -43,8 +56,9 @@ def atomic_json(path: Path, value: dict) -> None:
     temp.replace(path)
 
 
-def read_json(path: Path, *, max_bytes: int = 2_000_000) -> dict:
+def read_json(path: Path, *, max_bytes: int = 2_000_000, restrict_permissions: bool = True) -> dict:
     flags = os.O_RDONLY
+    flags |= getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -63,7 +77,8 @@ def read_json(path: Path, *, max_bytes: int = 2_000_000) -> dict:
             if file_stat.st_uid != os.getuid():
                 raise CoclaError("unsafe_artifact", "artifact is not owned by the current user")
             try:
-                os.fchmod(fd, 0o600)
+                if restrict_permissions:
+                    os.fchmod(fd, 0o600)
             except OSError as exc:
                 raise CoclaError("unsafe_artifact", "artifact permissions could not be restricted") from exc
         if file_stat.st_size > max_bytes:

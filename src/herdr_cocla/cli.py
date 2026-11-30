@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from .agents import AGENTS, TARGETS
 from .config import Config, config_path, state_dir
 from .errors import CoclaError
 from .service import CoclaService, MODES, doctor
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    json_errors = False
+
+    def error(self, message):
+        if self.json_errors:
+            print(json.dumps(CoclaError("invalid_arguments", message).envelope()))
+            self.exit(2)
+        super().error(message)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -21,7 +33,7 @@ def _parser() -> argparse.ArgumentParser:
         )
         return target
 
-    parser = argparse.ArgumentParser(prog="herdr-cocla")
+    parser = _ArgumentParser(prog="herdr-cocla")
     json_option(parser)
     sub = parser.add_subparsers(dest="command", required=True)
     json_option(sub.add_parser("doctor"))
@@ -31,6 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     start = json_option(session_sub.add_parser("start"))
     start.add_argument("name")
     start.add_argument("--cwd", type=Path, default=Path.cwd())
+    start.add_argument("--model", help="model alias or ID for the new session")
+    start.add_argument("--agent", choices=sorted(AGENTS), default="claude", help="interactive agent to start (default: claude)")
     json_option(session_sub.add_parser("list"))
     show = json_option(session_sub.add_parser("show"))
     show.add_argument("name")
@@ -44,6 +58,63 @@ def _parser() -> argparse.ArgumentParser:
     delegate.add_argument("--task", required=True)
     delegate.add_argument("--wait-lock", type=float, default=0)
     delegate.add_argument("--callback-terminal")
+    delegate.add_argument("--job-id", help="reserve this UUID for job recovery")
+    delegate.add_argument("--expect-cwd", type=Path, help="require this registered session directory")
+
+    broker = sub.add_parser("broker", help="serve review requests from a shared directory")
+    broker.add_argument("--directory", required=True, type=Path)
+    broker.add_argument("--repo", required=True, type=Path)
+    broker.add_argument("--session", required=True)
+    broker.add_argument("--notify-terminal", help="send a short result notification to this local Herdr terminal")
+    broker.add_argument("--ready-file", type=Path, help=argparse.SUPPRESS)
+
+    status = json_option(sub.add_parser("status", help="inspect review queues and terminals"))
+    status.add_argument("--queue", type=Path, action="append", default=[])
+
+    restart = json_option(sub.add_parser("broker-restart", help="restart a verified review broker"))
+    restart.add_argument("repo", nargs="?", default=".")
+    restart.add_argument("model", nargs="?", choices=TARGETS, default="opus", metavar="TARGET")
+    restart.add_argument("--directory", type=Path)
+    restart.add_argument("--session")
+    restart.add_argument("--timeout", type=float, default=60)
+
+    launch = json_option(sub.add_parser(
+        "launch",
+        help="start the worker agent, the review broker, and Codex in Herdr",
+        epilog="Pass -- followed by Codex arguments to replace the configured codex_args for this launch.",
+    ))
+    launch.add_argument("repo", nargs="?", default=".", help="target repository (default: current directory)")
+    launch.add_argument(
+        "model", nargs="?", choices=TARGETS, default="opus", metavar="TARGET",
+        help="worker: opus, sonnet, claude, codex, or muse (default: opus)",
+    )
+    launch.add_argument("--worker-model", help="model for a newly started worker session")
+    connection = launch.add_mutually_exclusive_group()
+    connection.add_argument("--attach", "--attach-claude", "--attach-worker", action="store_true",
+                            help="attach to the worker before starting Codex")
+    connection.add_argument("--no-attach", action="store_true", help="prepare terminals without connecting")
+    launch.add_argument("--adopt-codex", metavar="TERMINAL", help="reuse this existing local Codex terminal")
+    launch.add_argument("--reuse-broker", action="store_true", help="use the broker already running for this review queue")
+    serve = sub.add_parser("serve", help="prepare the worker and run the review broker in the foreground")
+    serve.add_argument("repo")
+    serve.add_argument("model", choices=TARGETS, metavar="TARGET")
+    serve.add_argument("--worker-model", help="model for a newly started worker session")
+    serve.add_argument("--attach", action="store_true", help="attach to the worker before starting the broker")
+    submit = sub.add_parser(
+        "submit", help="publish a review request and wait; starts the worker and broker when none is running",
+    )
+    submit.add_argument(
+        "--mode", choices=("review", "implement"), default="review",
+        help="implement: the worker may edit files in the repo worktree and run builds and tests, never Git;"
+        " needs implement_enabled = true",
+    )
+    submit.add_argument("repo")
+    submit.add_argument("model", choices=TARGETS, metavar="TARGET")
+    submit.add_argument("task")
+    review_wait = sub.add_parser("wait", help="wait for a shared-queue review result by request ID")
+    review_wait.add_argument("repo")
+    review_wait.add_argument("model", choices=TARGETS, metavar="TARGET")
+    review_wait.add_argument("request_id")
 
     job = json_option(sub.add_parser("job"))
     job_sub = job.add_subparsers(dest="job_command", required=True)
@@ -88,6 +159,11 @@ def _set_config(config: Config, key: str, raw: str) -> dict:
             value = int(raw)
         except ValueError as exc:
             raise CoclaError("invalid_config_value", "integer value required") from exc
+    elif isinstance(current, list):
+        try:
+            value = json.loads(raw)
+        except ValueError as exc:
+            raise CoclaError("invalid_config_value", f"{key} requires a JSON array of strings") from exc
     else:
         value = raw
     setattr(config, key, value)
@@ -100,16 +176,82 @@ def _set_config(config: Config, key: str, raw: str) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    codex_args = None
+    if next((token for token in tokens if token != "--json"), None) == "launch" and "--" in tokens:
+        separator = tokens.index("--")
+        codex_args = tokens[separator + 1:]
+        tokens = tokens[:separator]
+    command_index = next((index for index, token in enumerate(tokens) if token != "--json"), 0)
+    if tokens[command_index:command_index + 2] == ["broker", "restart"]:
+        tokens[command_index:command_index + 2] = ["broker-restart"]
+    parser = _parser()
+    command = tokens[command_index] if command_index < len(tokens) else None
+    if "--json" in tokens and command in {"status", "broker-restart", "launch"}:
+        parser.json_errors = True
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                action.choices[command].json_errors = True
+    args = parser.parse_args(tokens)
+    if args.command == "launch" and not args.no_attach:
+        if getattr(args, "json", False):
+            if "--json" not in tokens[:command_index]:
+                parser.error("launch --json requires --no-attach")
+            print("Warning: global --json on interactive launch is deprecated", file=sys.stderr)
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("launch needs a terminal; use launch --no-attach")
+    if args.command == "broker-restart":
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            parser.error("--timeout must be a finite nonnegative number")
+        if args.session and not args.directory:
+            parser.error("--session requires --directory")
     if not hasattr(args, "json"):
         args.json = False
     try:
+        if args.command == "status":
+            from .status import format_status, project_status
+
+            status = project_status(state_dir(), args.queue)
+            _print(status if args.json else format_status(status), args.json)
+            return 1 if status["partial"] else 0
+        if args.command in {"submit", "wait"}:
+            from .review import ReviewWorkflow
+
+            workflow = ReviewWorkflow(Path(args.repo), args.model)
+            if args.command == "submit":
+                def load_config() -> Config:
+                    try:
+                        return Config.load()
+                    except (OSError, ValueError) as exc:
+                        raise CoclaError("invalid_config", str(exc)) from exc
+
+                def service_factory() -> CoclaService:
+                    return CoclaService(state_dir(), load_config())
+
+                if args.mode == "implement" and not load_config().implement_enabled:
+                    # The broker refuses too; failing here saves a round trip through the queue.
+                    raise CoclaError(
+                        "implement_disabled",
+                        "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
+                    )
+                return workflow.submit(args.task, service_factory, mode=args.mode)
+            return workflow.wait(args.request_id)
         try:
             config = Config.load()
         except (OSError, ValueError) as exc:
             raise CoclaError("invalid_config", str(exc)) from exc
         if args.command == "doctor":
             result = doctor(config)
+        elif args.command == "broker":
+            from .broker import ReviewBroker
+
+            from .hc import HcClient
+
+            ReviewBroker(
+                args.directory, args.repo, args.session,
+                notify_terminal=args.notify_terminal, hc=HcClient(config.hc_command),
+            ).serve(ready_file=args.ready_file)
+            return 0
         elif args.command == "config":
             result = (
                 {"ok": True, "path": str(config_path()), "config": asdict(config)}
@@ -118,9 +260,35 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             service = CoclaService(state_dir(), config)
-            if args.command == "session":
+            if args.command == "broker-restart":
+                from .review import ReviewWorkflow
+
+                workflow = ReviewWorkflow(Path(args.repo), args.model, directory=args.directory, session=args.session)
+                result = workflow.restart(service, timeout=args.timeout)
+                _print(result, args.json)
+                return 3 if result.get("timed_out") else 0
+            if args.command in {"launch", "serve"}:
+                from .review import ReviewWorkflow
+
+                workflow = ReviewWorkflow(Path(args.repo), args.model, worker_model=args.worker_model)
+                if args.command == "launch":
+                    result = workflow.launch(
+                        service, attach=args.attach, reuse_broker=args.reuse_broker,
+                        adopt_codex=args.adopt_codex, no_attach=args.no_attach,
+                        codex_args=config.codex_args if codex_args is None else codex_args,
+                        client_command=config.codex_command,
+                    )
+                    if args.json and args.no_attach:
+                        _print(result, True)
+                else:
+                    workflow.prepare_session(service, attach=args.attach)
+                    workflow.broker.serve()
+                return 0
+            elif args.command == "session":
                 if args.session_command == "start":
-                    result = {"ok": True, "session": service.start_session(args.name, args.cwd)}
+                    result = {"ok": True, "session": service.start_session(
+                        args.name, args.cwd, model=args.model, agent=args.agent,
+                    )}
                 elif args.session_command == "list":
                     result = {"ok": True, "sessions": service.list_sessions()}
                 else:
@@ -135,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
                     args.task,
                     wait_lock=args.wait_lock,
                     callback_terminal=args.callback_terminal,
+                    job_id=args.job_id,
+                    expected_cwd=args.expect_cwd,
                 )
             elif args.command == "job":
                 if args.job_command == "get":
@@ -149,8 +319,21 @@ def main(argv: list[str] | None = None) -> int:
                 result = service.cleanup()
         _print(result, args.json)
         return 0 if result.get("ok", True) else 1
-    except CoclaError as exc:
-        print(json.dumps(exc.envelope(), ensure_ascii=False, indent=2), file=sys.stderr)
+    except (CoclaError, OSError) as exc:
+        if isinstance(exc, OSError):
+            if args.command not in {"broker-restart", "status", "launch"}:
+                raise
+            exc = CoclaError("operation_io_error", str(exc))
+        noninteractive = args.command in {"broker-restart", "status"} or (
+            args.command == "launch" and args.no_attach
+        )
+        destination = sys.stdout if noninteractive and args.json else sys.stderr
+        print(json.dumps(exc.envelope(), ensure_ascii=False, indent=2), file=destination)
+        if noninteractive and exc.code not in {
+            "invalid_name", "invalid_repo", "invalid_codex_terminal", "codex_terminal_conflict",
+            "session_cwd_mismatch", "broker_binding_mismatch", "broker_target_unverified",
+        }:
+            return 4
         return 2
     except KeyboardInterrupt:
         print(json.dumps(CoclaError("interrupted", "interrupted by user").envelope()), file=sys.stderr)

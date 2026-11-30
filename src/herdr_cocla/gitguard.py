@@ -1,0 +1,158 @@
+"""Independent Git checks around an implement job.
+
+An implement worker may edit files in its worktree and run builds and tests, but must leave
+Git alone: no commit, staging, branch switch, merge, rebase, or push. herdr-cocla records the
+worktree before the job and verifies it afterwards instead of trusting the worker's report.
+
+Refs under refs/heads are shared by every worktree of a repository, so only this worktree's
+HEAD, its branch and that branch's upstream are compared; commits that other sessions make on
+other branches are not violations.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+from .errors import CoclaError
+
+# Muse Code's Linux sandbox creates directories such as .hg/ or .sl/ at the workspace root as
+# mount targets and marks them with these files. Muse documents a directory holding only
+# these markers as sandbox residue that is safe to delete; they outlive the sandbox when a
+# sandboxed process (for example a backgrounded build) is still running.
+SANDBOX_MARKER = ".tbh-sandbox-mountpoint."
+
+# Files Git leaves in the worktree's git dir while an operation is in progress.
+IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG")
+
+
+def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
+            stdin=subprocess.DEVNULL, timeout=60, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CoclaError("git_failed", f"git {args[0]} failed: {exc}") from exc
+    if check and completed.returncode != 0:
+        raise CoclaError("git_failed", f"git {' '.join(args)} failed: {completed.stderr.strip()[:500]}")
+    return completed
+
+
+def _optional(cwd: Path, *args: str) -> str | None:
+    completed = _git(cwd, *args, check=False)
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip() or None
+
+
+def changes(cwd: Path) -> list[dict]:
+    """Uncommitted changes, including untracked files, from git status."""
+    output = _git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none").stdout
+    entries = output.split("\0")
+    result = []
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        item = {"path": entry[3:], "index": entry[0], "worktree": entry[1]}
+        if entry[0] in "RC":
+            # Renames and copies are followed by the original path.
+            item["from"] = entries[index] if index < len(entries) else ""
+            index += 1
+        result.append(item)
+    return result
+
+
+def remove_sandbox_residue(cwd: Path) -> list[str]:
+    """Delete top-level untracked directories that hold nothing but sandbox mountpoint markers."""
+    removed = []
+    for entry in sorted(cwd.iterdir()):
+        if entry.is_symlink() or not entry.is_dir() or entry.name == ".git":
+            continue
+        children = list(entry.iterdir())
+        if not children or not all(
+            child.name.startswith(SANDBOX_MARKER) and child.is_file() and not child.is_symlink() for child in children
+        ):
+            continue
+        if _git(cwd, "ls-files", "--", entry.name).stdout.strip():
+            continue
+        shutil.rmtree(entry)
+        removed.append(entry.name)
+    return removed
+
+
+def snapshot(cwd: Path) -> dict:
+    """Record the worktree before an implement job; it must be a clean worktree root."""
+    cwd = cwd.resolve()
+    top = Path(_git(cwd, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    if top != cwd:
+        raise CoclaError("not_worktree_root", f"implement jobs need the worktree root as session directory, got {cwd} in {top}")
+    residue = remove_sandbox_residue(cwd)
+    pending = changes(cwd)
+    if pending:
+        raise CoclaError(
+            "worktree_dirty", "implement jobs need a clean worktree; commit or remove the changes first",
+            details={"changes": pending[:50]},
+        )
+    in_progress = _in_progress(cwd)
+    if in_progress:
+        raise CoclaError("git_operation_in_progress", f"a Git operation is in progress: {', '.join(in_progress)}")
+    head = _git(cwd, "rev-parse", "--verify", "HEAD").stdout.strip()
+    upstream_ref = _optional(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    return {
+        "head": head,
+        "branch": _optional(cwd, "symbolic-ref", "-q", "HEAD"),
+        "upstream_ref": upstream_ref,
+        "upstream": _optional(cwd, "rev-parse", "--verify", "-q", "@{upstream}") if upstream_ref else None,
+        "sandbox_residue_removed": residue,
+    }
+
+
+def _in_progress(cwd: Path) -> list[str]:
+    found = []
+    for name in IN_PROGRESS:
+        path = _git(cwd, "rev-parse", "--git-path", name).stdout.strip()
+        if (cwd / path).exists():
+            found.append(name)
+    return found
+
+
+def verify(cwd: Path, before: dict) -> dict:
+    """Compare the worktree with its snapshot. Returns the observed changes and any violations."""
+    cwd = cwd.resolve()
+    after = {
+        "head": _optional(cwd, "rev-parse", "--verify", "HEAD"),
+        "branch": _optional(cwd, "symbolic-ref", "-q", "HEAD"),
+        "upstream": (
+            _optional(cwd, "rev-parse", "--verify", "-q", before["upstream_ref"]) if before.get("upstream_ref") else None
+        ),
+    }
+    residue = remove_sandbox_residue(cwd)
+    observed = changes(cwd)
+    violations = []
+    if after["head"] != before["head"]:
+        violations.append(f"HEAD moved from {before['head']} to {after['head']}")
+    if after["branch"] != before["branch"]:
+        violations.append(f"branch changed from {before['branch']} to {after['branch']}")
+    if before.get("upstream_ref") and after["upstream"] != before.get("upstream"):
+        violations.append(f"upstream {before['upstream_ref']} moved from {before['upstream']} to {after['upstream']}")
+    staged = [item["path"] for item in observed if item["index"] not in {" ", "?"}]
+    if staged:
+        violations.append(f"changes were staged: {', '.join(staged[:20])}")
+    for name in _in_progress(cwd):
+        violations.append(f"a Git operation was left in progress: {name}")
+    return {
+        "ok": not violations,
+        "head_before": before["head"],
+        "head_after": after["head"],
+        "branch": before["branch"],
+        "violations": violations,
+        "sandbox_residue_removed": residue,
+        "files_changed": sorted({item["path"] for item in observed}),
+        "changes": observed,
+    }

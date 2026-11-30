@@ -1,7 +1,9 @@
 # herdr-cocla
 
 `herdr-cocla` lets Codex delegate a bounded task to an ordinary interactive
-Claude Code session running in `herdr-core`.
+Claude Code session running in `herdr-core`. The same protocol also works between
+other interactive agents: any of Claude Code, Codex, and Muse Code can ask another
+(see [Other agent pairs](#other-agent-pairs)).
 
 It deliberately does **not** use `claude -p`, Claude Agent SDK, the Anthropic
 API, or extracted OAuth credentials. Authentication and billing remain inside
@@ -17,6 +19,8 @@ allowance with Claude Code's own `/status` and `/usage` screens.
 - Python 3.11+
 - `herdr-core` / `hc`
 - official Claude Code CLI, already signed in
+- optional: Codex CLI and/or Muse Code (`muse`), already signed in, to use them as
+  workers or clients
 - macOS or Linux; Windows support is experimental
 
 ## Install from a checkout
@@ -57,6 +61,105 @@ under `~/.agents/skills/`. Start a new Codex session after installation. The CLI
 without the Skill; the Skill is the optional policy layer that teaches Codex when and
 how to delegate.
 
+## Other agent pairs
+
+The agent that answers is the **worker**; the agent that asks is the **client**.
+Any interactive agent you started yourself (Claude Code, Codex, or Muse Code) can be
+a client: it only runs `herdr-cocla submit`. The review target (the second positional
+argument of `submit`, `wait`, `launch`, `serve`, and `broker restart`) selects the
+worker:
+
+| Target | Worker | Session and default queue name |
+| --- | --- | --- |
+| `opus`, `sonnet` | Claude Code with that model | `<repo>-opus`, `<repo>-sonnet` |
+| `claude` | Claude Code, its configured model | `<repo>-claude` |
+| `codex` | Codex | `<repo>-codex` |
+| `muse` | Muse Code | `<repo>-muse` |
+
+```sh
+# From Claude Code or Muse Code: ask Codex
+herdr-cocla submit "$PWD" codex 'Review the current diff without editing files.'
+# From Claude Code or Codex: ask Muse Code
+herdr-cocla submit "$PWD" muse 'Review the current diff without editing files.'
+# From Muse Code: ask Claude Code (Opus)
+herdr-cocla submit "$PWD" opus 'Review the current diff without editing files.'
+```
+
+`submit` starts the worker session and its broker when no broker serves the queue,
+then publishes the request. Later submits reuse them. Workers are started without a
+Herdr parent, so they keep running after the client that started them exits.
+`launch` remains the way to start Codex together with a worker and broker.
+
+Notes:
+
+- Auto-start needs access to the Herdr core and the herdr-cocla state directory. A
+  sandboxed client must run `submit` outside its sandbox. Codex needs write access to
+  the queue (see `codex_args` above).
+- As a client, Muse Code runs `herdr-cocla submit` in its sandbox, which cannot write
+  the review queue under `~/herdr-cocla-reviews`. Muse asks for approval to retry
+  outside the sandbox. Choose **Always allow outside the sandbox in this workspace (p)**
+  once per repository. Muse stores the choice in `~/.config/muse/approval-policy.json`.
+  herdr-cocla never writes this approval itself.
+- First start of a worker in a repository may show an update or workspace trust
+  dialog (Muse Code workers skip the trust dialog: they start with
+  `--trust-workspace`, which trusts the directory for that run without saving it).
+  The request then stays pending. Answer the dialog with
+  `herdr-cocla attach SESSION` (the session name is printed by `submit`); the broker
+  sends the request once the worker reports `idle` or `done`.
+- `launch --worker-model MODEL` or `serve --worker-model MODEL` sets the model of a
+  newly started worker session (for example `gpt-5.5` for Codex). Reused sessions keep
+  their model. A registered session name always runs the same agent; reusing it for
+  another agent fails with `session_agent_mismatch`.
+- A Codex worker writes `result.json` outside its workspace. herdr-cocla therefore
+  starts it with `--add-dir <state>/jobs` and, unless `codex_worker_args` selects a
+  sandbox, `--sandbox workspace-write`. `--sandbox read-only` is refused because
+  Codex then exits on `--add-dir`.
+- Muse Code writes `result.json` through its own approval policy. If it asks for
+  approval, attach and decide there.
+- Worker defaults are configurable with `codex_command`, `muse_command`,
+  `codex_worker_args`, and `muse_worker_args`. Worker arguments that bypass approvals
+  or the sandbox are rejected.
+- Install the Skill for each client: Codex as above; Claude Code with
+  `mkdir -p ~/.claude/skills && cp -R skills/herdr-cocla ~/.claude/skills/`;
+  Muse Code with `muse skills install skills/herdr-cocla --scope user`.
+
+## Implement jobs
+
+A worker can also implement: edit files in its worktree and run builds and tests, while
+the client keeps Git. Enable it once (off by default):
+
+```sh
+herdr-cocla config set implement_enabled true
+herdr-cocla submit --mode implement /path/to/pr-worktree muse 'Implement ... Run cargo test.'
+```
+
+- Use a dedicated, clean worktree per writer, and pass its root as the repo. Dirty
+  worktrees, subdirectories and in-progress merges or rebases are refused before sending.
+- The worker must not commit, stage, switch branches, merge, rebase, pull, fetch, push, or
+  touch pull requests. herdr-cocla checks HEAD, the branch, its upstream and the index
+  itself afterwards; any change fails the job with `git_state_changed`.
+- The result carries `git_check` (`head_before`, `head_after`, `violations`, and
+  `files_changed` from `git status`), `files_changed_observed` on success, and the
+  worker's own `verification` list of the commands it ran with their exit codes.
+- The client then reviews the diff, commits and pushes.
+- A Muse Code worker writes the implement result inside the worktree
+  (`.herdr-cocla-<job_id>/result.json`), because its sandbox cannot write the jobs
+  directory. herdr-cocla moves the file out and removes the directory before the Git check.
+- A worker may end its turn while a backgrounded build or test still runs (Muse Code does
+  this after a few minutes). herdr-cocla keeps waiting for the result and sends the repair
+  prompt only after the worker stays idle without one for `implement_idle_grace_seconds`
+  (default 1200).
+- Muse Code's sandbox leaves directories such as `.hg/` or `.sl/` holding only
+  `.tbh-sandbox-mountpoint.*` markers at the worktree root. herdr-cocla removes such
+  untracked marker-only directories before the clean check and before the Git check, and
+  lists them in `sandbox_residue_removed`.
+- After reinstalling herdr-cocla, restart running brokers (`herdr-cocla broker-restart
+  REPO TARGET`); a broker keeps the code it started with.
+- Jobs may take up to `implement_timeout_seconds` (default 3600). Raise
+  `HERDR_REVIEW_WAIT_SECONDS` for `submit` to wait that long, or use `wait`.
+
+See [ADR-0007](docs/adr/0007-implement-mode.md).
+
 ## Quick start
 
 ```sh
@@ -77,11 +180,12 @@ the real interactive terminal.
 
 ```text
 herdr-cocla doctor
-herdr-cocla session start NAME [--cwd PATH]
+herdr-cocla session start NAME [--agent claude|codex|muse] [--cwd PATH] [--model MODEL]
 herdr-cocla session list
 herdr-cocla session show NAME
 herdr-cocla attach NAME
 herdr-cocla delegate --session NAME --mode consult|review|investigate --task TEXT
+herdr-cocla broker --directory PATH --repo PATH --session NAME
 herdr-cocla job get JOB_ID
 herdr-cocla job wait JOB_ID
 herdr-cocla job cancel JOB_ID
@@ -101,7 +205,151 @@ stable context percentage; non-zero values fail validation instead of being igno
 For a best-effort, bounded wake-up message to another verified hc terminal, pass
 `--callback-terminal TERMINAL` to `delegate`. The result artifact remains authoritative.
 
+## Shared-directory reviews from Codex
+
+The broker runs on Linux or macOS in a regular terminal on the herdr-core host.
+Codex needs read and write access to the shared directory as the same user.
+Use a local filesystem that delivers native change notifications. The broker
+registers a Watchdog observer before scanning existing requests, then scans
+when notified. If the filesystem does not deliver an event for a published
+request, restarting the broker scans for it again.
+The broker uses the registered session and its normal Claude Code permissions.
+Review mode instructs Claude to leave project files untouched and uses the
+existing job artifact for the review result. Use a shared directory controlled
+by you and submit review prompts you trust.
+
+### Launch Codex, Claude and the broker together
+
+From the target repository, after installing the current CLI, run:
+
+```sh
+herdr-cocla launch
+```
+
+Launch defaults to the current directory and Opus. To override either default,
+pass `launch REPO` or `launch REPO sonnet`. In this example, the launcher starts
+new sessions with `claude --model opus` and reuses
+`herdr-cocla-opus` if it is already registered and live. Reused sessions keep
+their current model. Add `--attach` to check the model or complete first-time
+Claude Code setup, then detach with **Ctrl + `\`**.
+
+The launcher starts the broker in its own Herdr terminal, waits for it to be
+ready, then opens Codex in another Herdr terminal in the target repository.
+Detaching from Codex leaves both terminals running. The launcher prints the
+broker terminal address for checking its logs with `hc attach ADDRESS`.
+After exiting Codex, run the same `herdr-cocla launch` command again. Launch reuses
+a running broker for the same repository and Claude session, starts any missing
+components, and attaches to the repository’s managed Codex terminal. It starts
+a new Codex terminal when the previous one has exited. To adopt an existing
+local Codex terminal in the repository, run `herdr-cocla launch --adopt-codex ID`.
+A reused Codex keeps its original startup arguments. A broker without identity
+metadata needs a one-time migration. Use `status` to locate the queue and
+follow the restart procedure below. Resolve any Claude
+Code permission prompt in its own terminal with `herdr-cocla attach SESSION`.
+
+Store default Codex arguments with `config set`. Use a JSON array with one
+entry per argument. The setting is saved as a TOML array in the config file.
+
+```sh
+herdr-cocla config set codex_args '["--sandbox","workspace-write","--ask-for-approval","never","-c","sandbox_workspace_write.network_access=true"]'
+```
+
+To replace the saved arguments for one launch, put the Codex arguments after
+`--`. Put herdr-cocla options before it. A trailing `--` with no arguments
+clears the defaults for that launch.
+
+```sh
+herdr-cocla launch --reuse-broker -- --sandbox workspace-write --ask-for-approval never -c 'sandbox_workspace_write.network_access=true'
+```
+
+From Codex, the same CLI publishes the request and waits for its JSON result:
+
+```sh
+herdr-cocla submit "$HOME/src/herdr-cocla" opus \
+  'Review docs/adr/0002-project-broker-supervision.md without editing files.'
+```
+
+If waiting is interrupted or times out, use
+`herdr-cocla wait "$HOME/src/herdr-cocla" opus REQUEST_ID`.
+The default queue is `~/herdr-cocla-reviews/<repo>-<model>`. Set
+`HERDR_REVIEW_QUEUE` explicitly in both environments to use an existing queue
+for the same session and model. The `serve` subcommand starts the broker in the
+current terminal and leaves Codex startup to the caller.
+
+### Start the broker and publish requests manually
+
+From the local terminal, use an existing `herdr-cocla` session registered for
+`~/src/manga-face`. If you need a session, run
+`herdr-cocla session start sonnet-review --cwd "$HOME/src/manga-face" --model sonnet`.
+The broker uses the model already selected in that session.
+
+```sh
+herdr-cocla broker \
+  --directory "$HOME/herdr-cocla-reviews/manga-face" \
+  --repo "$HOME/src/manga-face" \
+  --session sonnet-review
+```
+
+After the broker reports that it is listening, publish the request from Codex.
+This example asks Sonnet to review the landmark-fitting and release rules in
+manga-face ADR 0002.
+
+```sh
+queue="$HOME/herdr-cocla-reviews/manga-face"
+request_id="adr-0002-sonnet-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+tmp=$(mktemp "$queue/requests/.request.XXXXXX")
+cat > "$tmp" <<EOF
+{"id":"$request_id","task":"Review docs/adr/0002-reference-guided-faces.md. Check the landmark-fitting assumptions and release rules for contradictions and missing edge cases. Cite file sections and report findings without editing project files."}
+EOF
+mv "$tmp" "$queue/requests/$request_id.json"
+printf '%s\n' "$queue/results/$request_id.json"
+```
+
+Once the printed result path exists, read it with `cat "$queue/results/$request_id.json"`.
+The request may contain only `id` and `task`. The ID must match the filename stem,
+start with an ASCII letter or digit, and contain at most 64 letters, digits,
+underscores, or hyphens. Use a fresh ID for each review. A result with `ok: true`
+contains the validated `result` with status `completed`. Other replies contain
+either a validated non-completed `result` or an `error`. Files with unusable IDs
+in their names are reported in `rejected/`.
+
+### Notify the requesting Codex terminal
+
+From the herdr-core host, use `hc ls` to confirm the local terminal ID of the
+running Codex session. Start the broker with that ID, for example `t22`:
+
+```sh
+herdr-cocla broker \
+  --directory "$HOME/herdr-cocla-reviews/manga-face" \
+  --repo "$HOME/src/manga-face" \
+  --session sonnet-review \
+  --notify-terminal t22
+```
+
+Codex publishes the same request JSON in `requests/`. After the broker publishes
+the result, Codex receives a short `HERDR_COCLA_REVIEW` message with the ID,
+status, and path. Codex reads the JSON at that path through the shared filesystem.
+The status is `completed`, `failed`, or `interrupted_unknown`. If the terminal
+closes or delivery fails, the result stays in `results/` and can be read
+directly. The broker does not retry notifications or replay existing results
+after restarting.
+
+Keep `results/` and `inflight/` intact. The broker uses them to recognize IDs
+it has already accepted. If it stops during dispatch, restart it with the same
+directory. It publishes `interrupted_unknown` for any unfinished dispatch and
+does not send the task again. Use the result's `job_id` with
+`herdr-cocla job recover JOB_ID` and `herdr-cocla job get JOB_ID` on the host.
+If the job is unknown or still active, inspect the session or wait for it to
+settle before deciding whether to submit a new ID.
+
 ## Recovery and live compatibility
+
+`doctor` checks the executables and billing-routing environment. To verify startup
+and socket access, run `herdr-cocla session start reviewer --cwd "$PWD"` in the
+environment that will use the CLI. If Codex denies Unix socket access, run
+`session start`, `attach`, and `delegate` from a regular local terminal on the
+herdr-core host. Codex needs permission to connect to the socket even if the core
+is already running.
 
 `job recover` inspects persisted jobs after an orchestrator or herdr-core restart. It
 never resubmits an uncertain task. A core-generation mismatch becomes
@@ -138,3 +386,31 @@ viewer. It does not use the legacy Herdr TUI socket API.
 See [ADR-0001](docs/adr/0001-interactive-claude-delegation-over-herdr-core.md)
 for the complete decision and threat model.
 
+
+### Inspect and restart review brokers
+
+`herdr-cocla status` lists review queues and their Herdr terminals. Add
+`--queue PATH` for a queue outside the defaults or `--json` for structured
+output. When Herdr is unavailable, status still reports the queue files it
+can read. Use `HC_SOCKET` if Herdr uses a custom local socket.
+
+Run `herdr-cocla broker restart REPO` to stop a managed broker after its
+current review and restart it on the same queue. For a manually configured
+queue, add `--directory PATH --session NAME`. If the wait times out, run
+the same command again to finish the restart. For an older broker without
+the stop protocol, pause submissions and stop it from its host terminal
+before running the restart command.
+
+Use `herdr-cocla launch --no-attach --json` to prepare the review workflow
+and get terminal IDs without taking over a terminal. New managed Claude
+sessions use local lifecycle hooks. The observation records contain state
+metadata and attempt IDs. For optional model and usage observations, set
+`HERDR_COCLA_STATUSLINE_COMMAND` to a status-line command you already use
+before creating a new session. Its display output is preserved.
+
+For `status`, `broker restart`, and noninteractive `launch`, exit code 0
+means success, 1 means a partial status snapshot, 2 means invalid arguments
+or an invalid target, 3 means the restart wait expired, and 4 means an
+operational failure. With `--json`, the result or error goes to stdout.
+Verified preflight contention keeps the head request queued for up to ten
+minutes, with delays capped at 30 seconds.

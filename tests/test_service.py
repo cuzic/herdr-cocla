@@ -6,8 +6,12 @@ import time
 import unittest
 import os
 import re
+import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import subprocess
 
 from herdr_cocla.config import Config
 from herdr_cocla.errors import CoclaError
@@ -22,9 +26,15 @@ class FakeHc:
         self.sent = []
         self.on_send = None
 
-    def start(self, name, cwd, claude_command):
+    APPS = {"claude": "claude-code", "codex": "codex", "muse": "muse"}
+
+    def start(self, name, cwd, claude_command, *, model=None, extra_args=()):
+        if not isinstance(claude_command, str):
+            claude_command = Path(claude_command[-1]).name
         address = f"t{len(self.terminals) + 1}"
-        self.terminals[address] = {"state": "live", "status": {"app": "claude-code", "state": "done"}, "turn": 0}
+        self.started = getattr(self, "started", []) + [(claude_command, model, list(extra_args))]
+        app = self.APPS.get(claude_command, "claude-code")
+        self.terminals[address] = {"state": "live", "status": {"app": app, "state": "done"}, "turn": 0}
         return {"address": address}
 
     def get(self, terminal):
@@ -34,11 +44,12 @@ class FakeHc:
 
     def send_wait(self, terminal, prompt, timeout):
         self.sent.append((terminal, prompt))
-        self.terminals[terminal]["status"] = {"app": "claude-code", "state": "working"}
+        app = self.terminals[terminal]["status"]["app"]
+        self.terminals[terminal]["status"] = {"app": app, "state": "working"}
         if self.on_send:
             self.on_send(terminal, prompt, len(self.sent))
         self.terminals[terminal]["turn"] += 1
-        self.terminals[terminal]["status"] = {"app": "claude-code", "state": "done"}
+        self.terminals[terminal]["status"] = {"app": app, "state": "done"}
         return {"started": True, "wait": {"turn": self.terminals[terminal]["turn"]}}
 
     def server_status(self):
@@ -96,6 +107,88 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["result"]["summary"], "looks good")
         self.assertIn("do not modify", self.fake.sent[0][1])
 
+    def test_explicit_job_id_is_recoverable_and_cannot_be_reused(self):
+        job_id = str(uuid.uuid4())
+        self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
+        response = self.service.delegate("reviewer", "review", "Review this", job_id=job_id, expected_cwd=self.root)
+        self.assertEqual(response["job_id"], job_id)
+        self.assertEqual(self.service.get_job(job_id)["result"], response["result"])
+        with self.assertRaises(CoclaError) as raised:
+            self.service.delegate("reviewer", "review", "Review again", job_id=job_id)
+        self.assertEqual(raised.exception.code, "job_exists")
+        self.assertEqual(len(self.fake.sent), 1)
+
+    def test_delegate_checks_expected_repository_before_dispatch(self):
+        with self.assertRaises(CoclaError) as raised:
+            self.service.delegate("reviewer", "review", "Review this", expected_cwd=self.root / "other")
+        self.assertEqual(raised.exception.code, "session_cwd_mismatch")
+        self.assertEqual(self.fake.sent, [])
+
+    def test_session_reuse_keeps_live_terminal_and_replaces_finished_terminal(self):
+        self.assertEqual(self.service.start_session("reviewer", self.root, reuse_existing=True), self.session)
+        terminal = self.session["terminal"]
+        self.fake.terminals[terminal]["state"] = "finished"
+        replacement = self.service.start_session("reviewer", self.root, model="opus", reuse_existing=True)
+        self.assertNotEqual(replacement["terminal"], terminal)
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_codex_worker_gets_result_directory_and_worker_args(self, which):
+        self.service.config.codex_worker_args = ["--sandbox", "workspace-write"]
+        record = self.service.start_session("codex-review", self.root, model="gpt-5.5", agent="codex")
+        self.assertEqual(record["agent"], "codex")
+        self.assertNotIn("observation", record)
+        self.assertEqual(self.fake.started[-1], (
+            "codex", "gpt-5.5", ["--sandbox", "workspace-write", "--add-dir", str(self.service.jobs)],
+        ))
+        self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
+        response = self.service.delegate("codex-review", "review", "Review this")
+        self.assertEqual(response["result"]["summary"], "looks good")
+        self.assertIn("interactive Codex session", self.fake.sent[-1][1])
+        self.assertEqual(self.service.get_job(response["job_id"])["request"]["agent"], "codex")
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_codex_worker_defaults_to_workspace_write_and_rejects_read_only(self, which):
+        self.service.start_session("codex-a", self.root, agent="codex")
+        self.assertEqual(self.fake.started[-1][2], ["--sandbox", "workspace-write", "--add-dir", str(self.service.jobs)])
+        self.service.config.codex_worker_args = ["-s", "read-only"]
+        with self.assertRaises(CoclaError) as raised:
+            self.service.start_session("codex-b", self.root, agent="codex")
+        self.assertEqual(raised.exception.code, "invalid_worker_args")
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_worker_uses_muse_command_without_extra_directory(self, which):
+        self.service.config.muse_command = "muse"
+        self.service.start_session("muse-review", self.root, agent="muse", observe=True)
+        self.assertEqual(self.fake.started[-1], ("muse", None, ["--trust-workspace"]))
+        self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
+        self.service.delegate("muse-review", "review", "Review this")
+        self.assertIn("interactive Muse Code session", self.fake.sent[-1][1])
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_worker_trust_flag_is_not_duplicated(self, which):
+        self.service.config.muse_worker_args = ["--trust-workspace", "--model", "x"]
+        self.service.start_session("muse-review", self.root, agent="muse")
+        self.assertEqual(self.fake.started[-1][2], ["--trust-workspace", "--model", "x"])
+
+    @patch("herdr_cocla.service.shutil.which", return_value=None)
+    def test_missing_worker_executable_fails_before_hc(self, which):
+        with self.assertRaises(CoclaError) as raised:
+            self.service.start_session("codex-review", self.root, agent="codex")
+        self.assertEqual(raised.exception.code, "codex_not_found")
+        self.assertEqual(len(self.fake.terminals), 1)
+
+    def test_session_reuse_refuses_a_different_agent(self):
+        with self.assertRaises(CoclaError) as raised:
+            self.service.start_session("reviewer", self.root, reuse_existing=True, agent="codex")
+        self.assertEqual(raised.exception.code, "session_agent_mismatch")
+
+    def test_delegate_refuses_terminal_running_another_agent(self):
+        self.fake.terminals[self.session["terminal"]]["status"] = {"app": "codex", "state": "idle"}
+        with self.assertRaises(CoclaError) as raised:
+            self.service.delegate("reviewer", "review", "Review this")
+        self.assertEqual(raised.exception.code, "agent_mismatch")
+        self.assertEqual(self.fake.sent, [])
+
     def test_accounting_failure_never_hides_validated_result(self):
         self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
         original = self.service._record_completed_job
@@ -124,6 +217,7 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(CoclaError) as caught:
             self.service.delegate("reviewer", "consult", "Question")
         self.assertEqual(caught.exception.code, "agent_status_unavailable")
+        self.assertIn(f"hc read {self.session['terminal']}", caught.exception.message)
         self.assertEqual(self.fake.sent, [])
 
     def test_done_agent_status_is_ready(self):
@@ -313,3 +407,181 @@ class DoctorTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class ImplementTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "a.txt").write_text("one\n")
+        self.git("add", "a.txt")
+        self.git("commit", "-q", "-m", "init")
+        self.fake = FakeHc()
+        self.service = CoclaService(self.root / "state", Config(send_timeout_seconds=10, implement_enabled=True), self.fake)
+        self.service.start_session("impl", self.repo)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True,
+        )
+
+    def worker(self, action):
+        def on_send(terminal, prompt, count):
+            action()
+            ServiceTests._write_result(self, prompt)
+        self.fake.on_send = on_send
+
+    def test_edits_pass_and_observed_files_are_reported(self):
+        def edit():
+            (self.repo / "a.txt").write_text("two\n")
+            (self.repo / "new.txt").write_text("new\n")
+        self.worker(edit)
+        response = self.service.delegate("impl", "implement", "Change a.txt")
+        result = response["result"]
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["git_check"]["ok"])
+        self.assertEqual(result["files_changed_observed"], ["a.txt", "new.txt"])
+        self.assertIn("Policy: implement", self.fake.sent[-1][1])
+        self.assertIn("worktree_write", json.dumps(self.service.get_job(response["job_id"])["request"]))
+        self.assertTrue(self.service.get_job(response["job_id"])["result"]["git_check"]["ok"])
+        self.assertTrue(self.service.wait_job(response["job_id"], 1)["result"]["git_check"]["ok"])
+
+    def test_commit_by_worker_fails_the_job(self):
+        def commit():
+            (self.repo / "a.txt").write_text("two\n")
+            self.git("commit", "-q", "-am", "worker commit")
+        self.worker(commit)
+        result = self.service.delegate("impl", "implement", "Change a.txt")["result"]
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["code"], "git_state_changed")
+        self.assertEqual(result["error"]["worker_status"], "completed")
+        self.assertIn("HEAD moved", result["error"]["message"])
+
+    def test_staging_and_branch_switch_fail_the_job(self):
+        def stage_and_switch():
+            (self.repo / "a.txt").write_text("two\n")
+            self.git("add", "a.txt")
+            self.git("switch", "-q", "-c", "other")
+        self.worker(stage_and_switch)
+        result = self.service.delegate("impl", "implement", "Change a.txt")["result"]
+        self.assertEqual(result["status"], "failed")
+        message = result["error"]["message"]
+        self.assertIn("branch changed", message)
+        self.assertIn("staged", message)
+
+    def test_dirty_worktree_is_refused_before_sending(self):
+        (self.repo / "a.txt").write_text("dirty\n")
+        with self.assertRaises(CoclaError) as caught:
+            self.service.delegate("impl", "implement", "Change a.txt")
+        self.assertEqual(caught.exception.code, "worktree_dirty")
+        self.assertEqual(self.fake.sent, [])
+
+    def test_session_must_be_the_worktree_root(self):
+        (self.repo / "sub").mkdir()
+        self.service.start_session("impl-sub", self.repo / "sub")
+        with self.assertRaises(CoclaError) as caught:
+            self.service.delegate("impl-sub", "implement", "Change a.txt")
+        self.assertEqual(caught.exception.code, "not_worktree_root")
+
+    def test_implement_is_off_by_default(self):
+        self.service.config.implement_enabled = False
+        with self.assertRaises(CoclaError) as caught:
+            self.service.delegate("impl", "implement", "Change a.txt")
+        self.assertEqual(caught.exception.code, "implement_disabled")
+        self.assertEqual(self.fake.sent, [])
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_result_is_written_in_the_worktree_and_moved_out(self, which):
+        self.service.start_session("impl-muse", self.repo, agent="muse")
+        seen = {}
+
+        def edit():
+            (self.repo / "a.txt").write_text("two\n")
+            request = json.loads(next(self.service.jobs.glob("*/request.json")).read_text())
+            seen["dir"] = Path(request["workspace_result_dir"])
+            seen["created"] = seen["dir"].is_dir()
+        self.worker(edit)
+        response = self.service.delegate("impl-muse", "implement", "Change a.txt")
+        result = response["result"]
+        self.assertTrue(seen["created"])
+        self.assertEqual(seen["dir"].parent, self.repo)
+        self.assertFalse(seen["dir"].exists())
+        self.assertTrue(result["git_check"]["ok"])
+        self.assertEqual(result["files_changed_observed"], ["a.txt"])
+        self.assertTrue((self.service.jobs / response["job_id"] / "result.json").exists())
+        self.assertIn("inside the worktree only so that your sandbox can write it", self.fake.sent[-1][1])
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_review_result_stays_in_the_jobs_directory(self, which):
+        self.service.start_session("impl-muse", self.repo, agent="muse")
+        self.worker(lambda: None)
+        response = self.service.delegate("impl-muse", "review", "Review")
+        request = self.service.get_job(response["job_id"])["request"]
+        self.assertNotIn("workspace_result_dir", request)
+        self.assertTrue(request["result_path"].startswith(str(self.service.jobs)))
+
+    def test_result_written_after_the_turn_ended_is_awaited(self):
+        # The worker backgrounds its tests and ends the turn; the result comes in a later turn.
+        self.service.LATE_RESULT_POLL_SECONDS = 0
+        self.worker(lambda: (self.repo / "a.txt").write_text("two\n"))
+        on_send = self.fake.on_send
+        pending = {}
+        self.fake.on_send = lambda terminal, prompt, count: pending.setdefault("prompt", prompt)
+        original_get = self.fake.get
+        calls = {"n": 0}
+
+        def get(terminal):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                on_send(terminal, pending["prompt"], 1)
+            return original_get(terminal)
+        self.fake.get = get
+        result = self.service.delegate("impl", "implement", "Change a.txt")["result"]
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(self.fake.sent), 1)  # no repair prompt
+
+    def test_idle_worker_without_result_gets_the_repair_prompt_after_the_grace(self):
+        self.service.LATE_RESULT_POLL_SECONDS = 0
+        self.service.config.implement_idle_grace_seconds = 0
+        prompts = []
+
+        def on_send(terminal, prompt, count):
+            prompts.append(prompt)
+            if count == 2:
+                ServiceTests._write_result(self, prompts[0])
+        self.fake.on_send = on_send
+        result = self.service.delegate("impl", "implement", "Change a.txt")["result"]
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("RESULT REPAIR", prompts[1])
+
+    def test_sandbox_residue_is_removed_and_kept_out_of_the_check(self):
+        (self.repo / ".sl").mkdir()
+        (self.repo / ".sl" / ".tbh-sandbox-mountpoint.1").write_text("")
+
+        def edit():
+            (self.repo / "a.txt").write_text("two\n")
+            for name in (".hg", ".muse"):
+                (self.repo / name).mkdir()
+                (self.repo / name / ".tbh-sandbox-mountpoint.42").write_text("")
+            (self.repo / ".eden").mkdir()
+            (self.repo / ".eden" / "real.txt").write_text("keep\n")
+        self.worker(edit)
+        response = self.service.delegate("impl", "implement", "Change a.txt")
+        check = response["result"]["git_check"]
+        request = self.service.get_job(response["job_id"])["request"]
+        self.assertEqual(request["git_before"]["sandbox_residue_removed"], [".sl"])
+        self.assertEqual(check["sandbox_residue_removed"], [".hg", ".muse"])
+        self.assertFalse((self.repo / ".hg").exists())
+        self.assertEqual(check["files_changed"], [".eden/real.txt", "a.txt"])
+
+    def test_review_prompt_stays_read_only(self):
+        self.worker(lambda: None)
+        self.service.delegate("impl", "review", "Review")
+        self.assertIn("Policy: read-only", self.fake.sent[-1][1])

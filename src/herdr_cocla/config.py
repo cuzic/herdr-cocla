@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
@@ -17,6 +18,14 @@ def _platform_dir(kind: str) -> Path:
     return Path(os.environ.get(variable, fallback)) / "herdr-cocla"
 
 
+LIST_KEYS = ("codex_args", "codex_worker_args", "muse_worker_args")
+WORKER_ARG_KEYS = ("codex_worker_args", "muse_worker_args")
+BYPASS_FLAGS = {
+    "--dangerously-bypass-approvals-and-sandbox", "--dangerously-skip-permissions", "--yolo",
+    "--disable-approval", "--disable-sandbox",
+}
+
+
 @dataclass
 class Config:
     retention_days: int = 7
@@ -28,6 +37,19 @@ class Config:
     max_context_percent: int = 0
     hc_command: str = "hc"
     claude_command: str = "claude"
+    codex_command: str = "codex"
+    muse_command: str = "muse"
+    # Default arguments for the Codex client started by launch.
+    codex_args: list[str] = field(default_factory=list)
+    # Extra arguments for delegated worker sessions.
+    codex_worker_args: list[str] = field(default_factory=list)
+    muse_worker_args: list[str] = field(default_factory=list)
+    # Implement jobs let a worker edit its worktree (never Git); off unless enabled explicitly.
+    implement_enabled: bool = False
+    implement_timeout_seconds: int = 3600
+    # After the worker's turn ends without a result, how long it may stay idle before the
+    # repair prompt (a backgrounded build or test starts a new turn when it finishes).
+    implement_idle_grace_seconds: int = 1200
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
@@ -49,10 +71,28 @@ class Config:
         return cfg
 
     def validate(self) -> None:
+        for key in LIST_KEYS:
+            values = getattr(self, key)
+            if not isinstance(values, list) or any(not isinstance(arg, str) or "\0" in arg for arg in values):
+                raise ValueError(f"{key} must be an array of strings with no NUL characters")
+            try:
+                for arg in values:
+                    arg.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"{key} must contain valid UTF-8 text") from exc
+        for key in WORKER_ARG_KEYS:
+            if any(arg.split("=", 1)[0] in BYPASS_FLAGS for arg in getattr(self, key)):
+                raise ValueError(f"{key} must not bypass approvals or the sandbox")
         if not 1 <= self.retention_days <= 3650:
             raise ValueError("retention_days must be between 1 and 3650")
         if not 10 <= self.send_timeout_seconds <= 3600:
             raise ValueError("send_timeout_seconds must be between 10 and 3600")
+        if not isinstance(self.implement_enabled, bool):
+            raise ValueError("implement_enabled must be true or false")
+        if not 60 <= self.implement_timeout_seconds <= 86_400:
+            raise ValueError("implement_timeout_seconds must be between 60 and 86400")
+        if not 0 <= self.implement_idle_grace_seconds <= 86_400:
+            raise ValueError("implement_idle_grace_seconds must be between 0 and 86400")
         if not 1024 <= self.max_result_bytes <= 100_000_000:
             raise ValueError("max_result_bytes must be between 1024 and 100000000")
         if not 1 <= self.max_session_jobs <= 10_000:
@@ -63,7 +103,8 @@ class Config:
             raise ValueError("max_context_percent must be between 0 and 100")
         if self.max_context_percent != 0:
             raise ValueError("max_context_percent is not supported by current hc status; use 0")
-        for name, value in (("hc_command", self.hc_command), ("claude_command", self.claude_command)):
+        for name in ("hc_command", "claude_command", "codex_command", "muse_command"):
+            value = getattr(self, name)
             if not value or any(character.isspace() for character in value):
                 raise ValueError(f"{name} must be one executable path without arguments")
             lowered = value.lower()
@@ -79,6 +120,8 @@ class Config:
         for key, value in asdict(self).items():
             if isinstance(value, bool):
                 rendered = "true" if value else "false"
+            elif isinstance(value, list):
+                rendered = json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
             elif isinstance(value, str):
                 rendered = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
             else:

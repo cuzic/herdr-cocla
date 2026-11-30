@@ -7,19 +7,39 @@ import shutil
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .agents import AGENTS, agent as agent_spec
 from .config import Config
+from . import gitguard
 from .errors import CoclaError
-from .hc import HcClient
+from .hc import HcClient, TERMINAL_RE
+from .observation import input_observed, prepare_observation
 from .storage import atomic_json, ensure_private_dir, read_json, terminal_lock, utc_now
 
 PROTOCOL_VERSION = 1
-MODES = {"consult", "review", "investigate"}
+MODES = {"consult", "review", "investigate", "implement"}
+POLICIES = {
+    "read_only": "Policy: read-only; do not modify project files or run destructive commands.",
+    "worktree_write": (
+        "Policy: implement. You may edit files inside {cwd} and run builds and tests there.\n"
+        "Do not change Git state: no git add, commit, stash, reset, restore --staged, checkout or switch\n"
+        "of branches, merge, rebase, cherry-pick, pull, fetch, push, tag, or branch; and do not create or\n"
+        "update pull requests. Leave every change uncommitted in the worktree; the requester reviews the\n"
+        "diff and commits. herdr-cocla checks HEAD, the branch, its upstream and the index afterwards and\n"
+        "fails the job if any of them changed. Do not edit files outside {cwd} except the result file.\n"
+        "Record each build or test command you ran in \"verification\" as\n"
+        "{{\"command\": \"...\", \"exit_code\": 0, \"ok\": true, \"summary\": \"...\"}}, and the files you\n"
+        "changed in \"files_changed\".\n"
+        "Run every requested build and test to completion. If a command moves to the background, wait for it\n"
+        "to finish before writing the result; herdr-cocla keeps waiting after your turn ends. Write the\n"
+        "result file only when all requested work is done, then stop: do not continue working after it."
+    ),
+}
 STATUSES = {"completed", "needs_input", "blocked", "failed", "cancelled"}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-TERMINAL_RE = re.compile(r"^t[a-z0-9]+$")
 
 
 def _uuid7() -> str:
@@ -32,6 +52,15 @@ def _uuid7() -> str:
     value &= ~(0b11 << 62)
     value |= 0b10 << 62
     return str(uuid.UUID(int=value))
+
+
+def _codex_sandbox(args: list[str]) -> str | None:
+    for index, arg in enumerate(args):
+        if arg in {"-s", "--sandbox"} and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--sandbox="):
+            return arg.split("=", 1)[1]
+    return None
 
 
 class CoclaService:
@@ -52,37 +81,88 @@ class CoclaService:
     def _save_sessions(self, sessions: dict[str, dict]) -> None:
         atomic_json(self.sessions_file, {"version": 1, "sessions": sessions})
 
-    def start_session(self, name: str, cwd: Path) -> dict:
+    def start_session(
+        self, name: str, cwd: Path, *, model: str | None = None, reuse_existing: bool = False, observe: bool = False,
+        agent: str = "claude",
+    ) -> dict:
+        spec = agent_spec(agent)
         with terminal_lock(self.root, "session_registry", wait_seconds=60):
-            return self._start_session_locked(name, cwd)
+            return self._start_session_locked(
+                name, cwd, model=model, reuse_existing=reuse_existing, observe=observe and spec.observable, agent=spec.name,
+            )
 
-    def _start_session_locked(self, name: str, cwd: Path) -> dict:
+    def _start_session_locked(
+        self, name: str, cwd: Path, *, model: str | None, reuse_existing: bool, observe: bool, agent: str,
+    ) -> dict:
         if not NAME_RE.fullmatch(name):
             raise CoclaError("invalid_name", "session name must match [a-z0-9][a-z0-9_-]{0,31}")
         cwd = cwd.expanduser().resolve(strict=True)
         if not cwd.is_dir():
             raise CoclaError("invalid_cwd", "session cwd must be a directory")
         sessions = self._sessions()
-        if name in sessions:
+        existing = sessions.get(name)
+        if existing is not None:
+            if reuse_existing and Path(existing["cwd"]).resolve() != cwd:
+                raise CoclaError("session_cwd_mismatch", "registered session belongs to a different repository")
+            if reuse_existing and existing.get("agent", "claude") != agent:
+                raise CoclaError("session_agent_mismatch", f"registered session {name} runs a different agent")
             try:
-                current = self.hc.get(sessions[name]["terminal"])
-                if current.get("state") != "finished":
-                    raise CoclaError("session_exists", f"session already exists: {name}")
+                current = self.hc.get(existing["terminal"])
             except CoclaError as exc:
-                if exc.code == "session_exists":
+                if reuse_existing and exc.details.get("hc_kind") != "not_found":
                     raise
-        started = self.hc.start(name, cwd, self.config.claude_command)
+            else:
+                if current.get("state") != "finished":
+                    if reuse_existing:
+                        return existing
+                    raise CoclaError("session_exists", f"session already exists: {name}")
+        observation = None
+        spec = AGENTS[agent]
+        command = getattr(self.config, spec.command_key)
+        if agent != "claude":
+            # Herdr's core may not share this shell's PATH (for example pnpm or npm global bins),
+            # and Node-based agents also need their interpreter on PATH.
+            executable = shutil.which(command)
+            env = shutil.which("env", path=os.defpath)
+            if executable is None:
+                raise CoclaError(f"{agent}_not_found", f"{command} was not found on PATH")
+            if env is not None:
+                command = [env, f"PATH={os.environ.get('PATH', os.defpath)}", os.path.abspath(executable)]
+        extra_args = list(getattr(self.config, spec.worker_args_key)) if spec.worker_args_key else []
+        if spec.writable_dir_flag:
+            # The worker writes result.json under the private jobs directory, outside its workspace.
+            # Codex ignores extra writable roots (and exits) under its read-only sandbox.
+            sandbox = _codex_sandbox(extra_args)
+            if sandbox == "read-only":
+                raise CoclaError("invalid_worker_args", "a Codex worker cannot write its result under --sandbox read-only")
+            if sandbox is None:
+                extra_args.extend(["--sandbox", "workspace-write"])
+            extra_args.extend([spec.writable_dir_flag, str(self.jobs)])
+        extra_args.extend(arg for arg in spec.trust_args if arg not in extra_args)
+        if observe:
+            observation, settings = prepare_observation(self.root, cwd)
+            started = self.hc.start(
+                name, cwd, command, model=model,
+                session_id=observation["session_id"], settings=settings,
+            )
+        elif extra_args:
+            started = self.hc.start(name, cwd, command, model=model, extra_args=extra_args)
+        else:
+            started = self.hc.start(name, cwd, command, model=model)
         terminal = started.get("address") or started.get("terminal")
         if not terminal:
             raise CoclaError("hc_invalid_response", "hc run did not return a terminal address")
         record = {
             "name": name,
+            "agent": agent,
             "terminal": terminal,
             "cwd": str(cwd),
             "created_at": utc_now(),
             "jobs_completed": 0,
             "completed_jobs": [],
         }
+        if observation is not None:
+            record["observation"] = observation
         sessions[name] = record
         self._save_sessions(sessions)
         return record
@@ -152,22 +232,80 @@ class CoclaService:
                 sessions[name]["jobs_completed"] = int(sessions[name].get("jobs_completed", 0)) + 1
                 self._save_sessions(sessions)
 
+    LATE_RESULT_POLL_SECONDS = 5.0
+
+    def _await_late_result(self, job_id: str, terminal: str, deadline: float) -> None:
+        """Wait for a result that arrives after the worker's turn ended.
+
+        Agents such as Muse Code move a long build or test to the background and end the turn;
+        a new turn starts when it finishes. Asking for the result at the first turn end would cut
+        the job short, so wait while the worker works again, and stop waiting (and let the repair
+        prompt follow) only once it has stayed idle without a result for the grace period.
+        """
+        grace = self.config.implement_idle_grace_seconds
+        idle_since = None
+        while True:
+            try:
+                self._read_result(job_id)
+                return
+            except CoclaError as exc:
+                if exc.code != "not_found":
+                    return
+            now = time.monotonic()
+            if now >= deadline or (self._job_dir(job_id) / "cancel-requested.json").exists():
+                return
+            try:
+                semantic = self.hc.get(terminal).get("status")
+            except CoclaError:
+                return
+            state = semantic.get("state") if isinstance(semantic, dict) else semantic
+            if state in {"idle", "done"}:
+                idle_since = now if idle_since is None else idle_since
+                if now - idle_since >= grace:
+                    return
+            else:
+                idle_since = None
+            time.sleep(min(self.LATE_RESULT_POLL_SECONDS, max(0.0, deadline - now)))
+
+    def _check_implement(self, request: dict, result: dict) -> dict:
+        """Run herdr-cocla's own Git check once and attach it to the worker's result."""
+        if "git_check" not in request:
+            try:
+                check = gitguard.verify(Path(request["working_directory"]), request["git_before"])
+            except CoclaError as exc:
+                check = {"ok": False, "violations": [f"the Git check could not run: {exc.message}"]}
+            request["git_check"] = check
+        return self._apply_git_check(result, request["git_check"])
+
+    @staticmethod
+    def _apply_git_check(result: dict, check: dict) -> dict:
+        """A Git violation fails the job whatever the worker reported."""
+        result = {**result, "git_check": check}
+        if check.get("ok"):
+            result["files_changed_observed"] = check["files_changed"]
+        else:
+            result["error"] = {
+                "code": "git_state_changed",
+                "message": "the worker changed Git state: " + "; ".join(check["violations"]),
+                "worker_status": result.get("status"),
+                "worker_error": result.get("error"),
+            }
+            result["status"] = "failed"
+        return result
+
     def _prompt(self, request: dict) -> str:
         result_path = request["result_path"]
-        return f"""HERDR-COCLA DELEGATED JOB
-Protocol: {PROTOCOL_VERSION}
-Job ID: {request['job_id']}
-Mode: {request['mode']}
-Policy: read-only; do not modify project files or run destructive commands.
+        return f"""{self._attempt_header(request)}Mode: {request['mode']}
+{POLICIES[request.get('permission', 'read_only')].format(cwd=request['working_directory'])}
 
 Task:
 {request['task']}
 
-Work normally in this interactive Claude Code session and keep your normal answer visible.
+Work normally in this interactive {AGENTS[request.get('agent', 'claude')].display} session and keep your normal answer visible.
 Before finishing the turn, write the final machine-readable result to:
 {result_path}
 
-Write a temporary file in the same directory and atomically rename it to result.json.
+Write a temporary file in the same directory and atomically rename it to result.json.{self._workspace_result_note(request)}
 The JSON object must contain exactly this common contract (additional fields are allowed):
 {{
   "protocol_version": 1,
@@ -184,6 +322,24 @@ The JSON object must contain exactly this common contract (additional fields are
 Do not include credentials, hidden reasoning, or OAuth/session data. Writing result.json is part of this task.
 {self._notification_instruction(request)}
 """
+
+    @staticmethod
+    def _workspace_result_note(request: dict) -> str:
+        if not request.get("workspace_result_dir"):
+            return ""
+        return (
+            "\nThat directory is inside the worktree only so that your sandbox can write it; it is not part of"
+            "\nthe change. Do not stage it or list it in files_changed; herdr-cocla moves the file out and removes"
+            "\nthe directory."
+        )
+
+    @staticmethod
+    def _attempt_header(request: dict) -> str:
+        attempt = request["submission_attempt"]
+        return (
+            f"HERDR-COCLA {attempt['kind']}\nProtocol: {PROTOCOL_VERSION}\n"
+            f"Job ID: {request['job_id']}\nAttempt ID: {attempt['id']}\n"
+        )
 
     @staticmethod
     def _notification_instruction(request: dict) -> str:
@@ -211,8 +367,43 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         return value
 
     def _read_result(self, job_id: str) -> dict:
+        self._collect_workspace_result(job_id)
         value = read_json(self._job_dir(job_id) / "result.json", max_bytes=self.config.max_result_bytes)
         return self._validate_result(value, job_id)
+
+    def _collect_workspace_result(self, job_id: str) -> None:
+        """Move a result the worker wrote inside its worktree into the private job directory.
+
+        The worktree copy is removed, so it never shows up in the Git check or the diff.
+        """
+        directory = self._job_dir(job_id)
+        try:
+            request = read_json(directory / "request.json")
+        except CoclaError:
+            return
+        if not request.get("workspace_result_dir"):
+            return
+        source_dir = Path(request["workspace_result_dir"])
+        source = source_dir / "result.json"
+        if source_dir.is_symlink() or source.is_symlink():
+            raise CoclaError("invalid_result", "the worktree result path must not be a symbolic link")
+        if source.exists() and not (directory / "result.json").exists():
+            value = read_json(source, max_bytes=self.config.max_result_bytes, restrict_permissions=False)
+            atomic_json(directory / "result.json", value)
+        if source_dir.is_dir() and (directory / "result.json").exists():
+            shutil.rmtree(source_dir)
+
+    @contextmanager
+    def _lock_for_submission(self, directory: Path, request: dict, wait_seconds: float):
+        try:
+            with terminal_lock(self.root, request["terminal"], wait_seconds=wait_seconds):
+                yield
+        except CoclaError as exc:
+            if request["state"] == "created":
+                request["state"] = "not_sent"
+                request["error_code"] = exc.code
+                atomic_json(directory / "request.json", request)
+            raise
 
     def delegate(
         self,
@@ -222,12 +413,21 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         *,
         wait_lock: float = 0,
         callback_terminal: str | None = None,
+        job_id: str | None = None,
+        expected_cwd: Path | None = None,
     ) -> dict:
         if mode not in MODES:
             raise CoclaError("invalid_mode", f"mode must be one of: {', '.join(sorted(MODES))}")
         if not task.strip() or len(task) > 100_000:
             raise CoclaError("invalid_task", "task must contain 1 to 100000 characters")
+        if mode == "implement" and not self.config.implement_enabled:
+            raise CoclaError(
+                "implement_disabled",
+                "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
+            )
         session = self.session(session_name)
+        if expected_cwd is not None and Path(session["cwd"]).resolve() != expected_cwd.resolve():
+            raise CoclaError("session_cwd_mismatch", "registered session directory differs from the expected repository")
         self._check_session_budget(session)
         terminal = session["terminal"]
         if callback_terminal:
@@ -236,48 +436,91 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             callback_state = self.hc.get(callback_terminal)
             if callback_state.get("state") == "finished":
                 raise CoclaError("invalid_callback", "callback terminal is not live")
-        job_id = _uuid7()
-        job_dir = ensure_private_dir(self.jobs / job_id)
+        job_dir = self._job_dir(job_id if job_id is not None else _uuid7())
+        job_id = job_dir.name
+        spec = AGENTS[session.get("agent", "claude")]
+        workspace_result_dir = (
+            Path(session["cwd"]) / f".herdr-cocla-{job_id}" if mode == "implement" and spec.result_in_workspace else None
+        )
+        try:
+            job_dir.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            raise CoclaError("job_exists", "job ID has already been used", details={"job_id": job_id}) from exc
         request = {
             "protocol_version": PROTOCOL_VERSION,
             "job_id": job_id,
             "created_at": utc_now(),
             "mode": mode,
             "working_directory": session["cwd"],
-            "permission": "read_only",
+            "permission": "worktree_write" if mode == "implement" else "read_only",
             "task": task,
             "session": session_name,
+            "agent": session.get("agent", "claude"),
             "terminal": terminal,
-            "result_path": str(job_dir / "result.json"),
+            "result_path": str((workspace_result_dir or job_dir) / "result.json"),
             "state": "created",
         }
+        if workspace_result_dir is not None:
+            request["workspace_result_dir"] = str(workspace_result_dir)
+        if observation := session.get("observation"):
+            request["claude_instance"] = observation["instance"]
         if callback_terminal:
             request["callback_terminal"] = callback_terminal
         atomic_json(job_dir / "request.json", request)
 
-        with terminal_lock(self.root, terminal, wait_seconds=wait_lock):
+        with self._lock_for_submission(job_dir, request, wait_lock):
             terminal_state = self.hc.get(terminal)
             semantic = terminal_state.get("status")
             semantic_state = semantic.get("state") if isinstance(semantic, dict) else semantic
-            if semantic_state not in {"idle", "done"}:
-                request["state"] = "agent_status_unavailable" if not semantic_state else "not_ready"
-                atomic_json(job_dir / "request.json", request)
+            spec = AGENTS[request["agent"]]
+            app = semantic.get("app") if isinstance(semantic, dict) else None
+            if isinstance(app, str) and app != spec.hc_app:
                 raise CoclaError(
-                    request["state"],
-                    f"Claude terminal must report idle or done, got {semantic_state or 'unknown'}",
+                    "agent_mismatch", f"session {session_name} expected {spec.display}, but the terminal runs {app}",
                     details={"job_id": job_id, "terminal": terminal},
                 )
+            if semantic_state not in {"idle", "done"}:
+                message = f"{spec.display} terminal must report idle or done, got {semantic_state or 'unknown'}"
+                if not semantic_state:
+                    message += (
+                        f"; the agent may be waiting at a startup prompt (workspace trust, update, sign-in):"
+                        f" check `hc read {terminal}`"
+                    )
+                raise CoclaError(
+                    "agent_status_unavailable" if not semantic_state else "not_ready",
+                    message,
+                    details={"job_id": job_id, "terminal": terminal},
+                )
+            if mode == "implement":
+                # Before the job is marked running: a dirty or mid-operation worktree is a preflight error.
+                request["git_before"] = gitguard.snapshot(Path(session["cwd"]))
+                if request.get("workspace_result_dir"):
+                    # After the clean-worktree check; herdr-cocla moves the result out and removes it.
+                    Path(request["workspace_result_dir"]).mkdir(mode=0o700)
             request["turn_before"] = terminal_state.get("turn")
             request["core_generation"] = self._core_generation()
             request["state"] = "running"
+            request["submission_attempt"] = {"id": uuid.uuid4().hex, "kind": "DELEGATED JOB"}
             atomic_json(job_dir / "request.json", request)
-            self.hc.send_wait(terminal, self._prompt(request), self.config.send_timeout_seconds)
+            try:
+                timeout = self.config.implement_timeout_seconds if mode == "implement" else self.config.send_timeout_seconds
+                sent_at = time.monotonic()
+                self.hc.send_wait(terminal, self._prompt(request), timeout)
+            except CoclaError as exc:
+                if exc.code == "hc_failed" and exc.details.get("hc_kind") in {"not_found", "finished", "invalid_params"}:
+                    request.update(state="not_sent", error_code=exc.code, hc_kind=exc.details["hc_kind"])
+                    atomic_json(job_dir / "request.json", request)
+                raise
+            request["submission_attempt"]["send_returned_at"] = utc_now()
+            atomic_json(job_dir / "request.json", request)
             cancel_path = job_dir / "cancel-requested.json"
             if cancel_path.exists():
                 request["state"] = "cancelled"
                 request["cancelled_at"] = utc_now()
                 atomic_json(job_dir / "request.json", request)
                 return {"ok": True, "job_id": job_id, "cancelled": True}
+            if mode == "implement":
+                self._await_late_result(job_id, terminal, sent_at + timeout)
             try:
                 result = self._read_result(job_id)
             except CoclaError as first:
@@ -285,8 +528,12 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                     request["state"] = "protocol_incomplete"
                     atomic_json(job_dir / "request.json", request)
                     raise CoclaError("protocol_incomplete", first.message, details={"job_id": job_id}) from first
+                request.setdefault("prior_submission_attempts", []).append(request["submission_attempt"])
+                request["submission_attempt"] = {"id": uuid.uuid4().hex, "kind": "RESULT REPAIR"}
+                atomic_json(job_dir / "request.json", request)
                 repair = (
-                    f"HERDR-COCLA repair for job {job_id}: the required result artifact is missing or invalid "
+                    self._attempt_header(request)
+                    + "The required result artifact is missing or invalid "
                     f"({first.message}). Do not redo the task. Write a valid result.json now at {request['result_path']}."
                 )
                 self.hc.send_wait(terminal, repair, min(self.config.send_timeout_seconds, 120))
@@ -296,6 +543,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                     request["state"] = "protocol_incomplete"
                     atomic_json(job_dir / "request.json", request)
                     raise CoclaError("protocol_incomplete", second.message, details={"job_id": job_id}) from second
+            if mode == "implement":
+                result = self._check_implement(request, result)
             request["state"] = "finished"
             request["completed_at"] = utc_now()
             request["session_accounted"] = False
@@ -320,6 +569,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         result = None
         if (directory / "result.json").exists():
             result = self._read_result(job_id)
+            if request.get("git_check"):
+                result = self._apply_git_check(result, request["git_check"])
         return {"ok": True, "job_id": job_id, "request": request, "result": result}
 
     def wait_job(self, job_id: str, timeout: int = 300) -> dict:
@@ -327,7 +578,13 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         while time.monotonic() < deadline:
             try:
                 result = self._read_result(job_id)
-                return {"ok": True, "job_id": job_id, "result": result}
+                request = read_json(self._job_dir(job_id) / "request.json")
+                if not request.get("git_before"):
+                    return {"ok": True, "job_id": job_id, "result": result}
+                # Implement jobs: report only after herdr-cocla's own Git check
+                # (made by delegate, or by job recover if delegate did not finish).
+                if request.get("git_check"):
+                    return {"ok": True, "job_id": job_id, "result": self._apply_git_check(result, request["git_check"])}
             except CoclaError as exc:
                 if exc.code != "not_found":
                     raise
@@ -359,7 +616,7 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
     def _recover_one(self, directory: Path, current_generation: dict) -> dict:
         request = read_json(directory / "request.json")
         state = request.get("state")
-        if state in {"finished", "cancelled", "protocol_incomplete", "interrupted_unknown"}:
+        if state in {"finished", "cancelled", "protocol_incomplete", "interrupted_unknown", "not_sent"}:
             if (
                 state == "finished"
                 and request.get("session_accounted", True) is False
@@ -388,6 +645,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             request["recovered_at"] = utc_now()
             atomic_json(directory / "request.json", request)
             return {"job_id": request.get("job_id"), "state": request["state"], "changed": True}
+        if request.get("git_before"):
+            self._check_implement(request, result)
         request["state"] = "finished"
         request["completed_at"] = result.get("completed_at", utc_now())
         atomic_json(directory / "request.json", request)
@@ -409,7 +668,10 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 continue
             try:
                 with terminal_lock(self.root, terminal, wait_seconds=0):
-                    recovered.append(self._recover_one(directory, current_generation))
+                    outcome = self._recover_one(directory, current_generation)
+                    if input_observed(self.root, snapshot):
+                        outcome["claude_input_observed"] = True
+                    recovered.append(outcome)
             except CoclaError as exc:
                 if exc.code != "session_busy":
                     raise
@@ -462,6 +724,15 @@ def doctor(config: Config, hc: HcClient | None = None) -> dict:
     else:
         checks.append({"name": "claude", "ok": False, "detail": "not found"})
         ok = False
+    for spec in AGENTS.values():
+        if spec.name == "claude":
+            continue
+        command = getattr(config, spec.command_key)
+        found = shutil.which(command)
+        checks.append({
+            "name": spec.name, "ok": bool(found), "warning": not found,
+            "detail": found or f"not found; required only to delegate to or launch {spec.display}",
+        })
     present = sorted(name for name in ROUTING_ENV_NAMES if os.environ.get(name))
     checks.append(
         {
