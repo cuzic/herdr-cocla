@@ -30,6 +30,33 @@ yourself unless the user asks otherwise.
 7. If a worker terminal is blocked on permission, a trust dialog, or first-time setup,
    tell the user to attach. Never type an approval or add permission-bypass flags.
 
+Choosing the session directory for a review: the worker starts in REPO, and Claude
+Code stops at "trust this folder" in a directory it has not trusted, so `delegate`
+reports `not_ready`. Do not create a fresh clone (for example under /tmp) to review a
+PR or branch.
+
+1. Run `herdr-cocla status --json` first. If a queue for the same `repo` and target
+   already has a live worker that is not blocked, submit with exactly that `repo` path
+   so the existing worker and broker are reused.
+2. Otherwise use the existing, already trusted checkout of the target repository as
+   REPO (where you or the user normally work), not a new directory.
+3. Do not switch that checkout to the PR branch. Ask the worker to read the change
+   through Git or gh instead:
+
+   ```sh
+   git -C "$REPO" fetch origin pull/189/head   # make the PR commits available locally; no checkout
+   herdr-cocla submit "$REPO" opus 'Review PR #189. Read it with `gh pr diff 189` or
+   `git diff origin/main...FETCH_HEAD`, and `git show FETCH_HEAD:path/to/file` for full
+   files. Do not check out branches or edit files.'
+   ```
+
+   Run the fetch yourself before submitting; a read-only worker should only read.
+   `git show <commit>` and `git diff <base>...<head>` work the same way for local branches.
+4. If no trusted checkout exists, stop and tell the user: the worker needs a directory
+   they have trusted; they can run `herdr-cocla attach SESSION` and answer the trust
+   prompt themselves, or name a checkout to use. Never answer the trust prompt, add
+   bypass flags, or edit trust settings on their behalf.
+
 Implement jobs (only when the user asks for implementation and the setting
 `implement_enabled` is on): `herdr-cocla submit --mode implement WORKTREE TARGET 'TASK'`.
 The worker may edit files in that clean, dedicated worktree and run builds and tests,
