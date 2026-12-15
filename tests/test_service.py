@@ -403,6 +403,19 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("/status", response["notice"])
         self.assertIn("/usage", response["notice"])
 
+    def test_doctor_passes_without_optional_agents(self):
+        completed = __import__("subprocess").CompletedProcess(["claude", "--version"], 0, "2.1.330\n", "")
+        from unittest.mock import patch
+        which = lambda name: None if name in ("codex", "muse") else f"/bin/{name}"
+        with patch("herdr_cocla.service.shutil.which", side_effect=which), \
+             patch("herdr_cocla.service.subprocess.run", return_value=completed), \
+             patch.dict(os.environ, {}, clear=True):
+            response = doctor(Config(), self.FakeDoctorHc())
+        self.assertTrue(response["ok"])
+        for check in response["checks"]:
+            self.assertTrue(check["ok"], check)
+            self.assertEqual(bool(check.get("warning")), check["name"] in ("codex", "muse"))
+
 
 if __name__ == "__main__":
     unittest.main()

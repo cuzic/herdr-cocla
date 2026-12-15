@@ -730,7 +730,7 @@ def doctor(config: Config, hc: HcClient | None = None) -> dict:
         command = getattr(config, spec.command_key)
         found = shutil.which(command)
         checks.append({
-            "name": spec.name, "ok": bool(found), "warning": not found,
+            "name": spec.name, "ok": True, "warning": not found,
             "detail": found or f"not found; required only to delegate to or launch {spec.display}",
         })
     present = sorted(name for name in ROUTING_ENV_NAMES if os.environ.get(name))
