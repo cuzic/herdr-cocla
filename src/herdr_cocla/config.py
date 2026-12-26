@@ -50,6 +50,8 @@ class Config:
     # After the worker's turn ends without a result, how long it may stay idle before the
     # repair prompt (a backgrounded build or test starts a new turn when it finishes).
     implement_idle_grace_seconds: int = 1200
+    # Each --verify command that submit or wait runs after an implement job.
+    verify_timeout_seconds: int = 3600
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
@@ -93,6 +95,8 @@ class Config:
             raise ValueError("implement_timeout_seconds must be between 60 and 86400")
         if not 0 <= self.implement_idle_grace_seconds <= 86_400:
             raise ValueError("implement_idle_grace_seconds must be between 0 and 86400")
+        if not 1 <= self.verify_timeout_seconds <= 86_400:
+            raise ValueError("verify_timeout_seconds must be between 1 and 86400")
         if not 1024 <= self.max_result_bytes <= 100_000_000:
             raise ValueError("max_result_bytes must be between 1024 and 100000000")
         if not 1 <= self.max_session_jobs <= 10_000:

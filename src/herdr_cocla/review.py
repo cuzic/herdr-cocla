@@ -359,6 +359,7 @@ class ReviewWorkflow:
 
     def submit(
         self, task: str, service_factory: Callable[[], CoclaService] | None = None, *, mode: str = "review",
+        after: Callable[[dict], dict] | None = None,
     ) -> int:
         """Publish a request and wait. With service_factory, start the worker and broker when none is running."""
         if mode not in QUEUE_MODES:
@@ -378,7 +379,7 @@ class ReviewWorkflow:
             atomic_json(self.broker.inbox / f"{request_id}.json", request)
         except (OSError, UnicodeError) as exc:
             raise CoclaError("request_write_failed", str(exc)) from exc
-        return self._wait(request_id, timeout)
+        return self._wait(request_id, timeout, after)
 
     def _auto_start(self, service: CoclaService) -> None:
         deadline = time.monotonic() + BROKER_START_TIMEOUT
@@ -400,12 +401,13 @@ class ReviewWorkflow:
             file=sys.stderr,
         )
 
-    def wait(self, request_id: str) -> int:
+    def wait(self, request_id: str, after: Callable[[dict], dict] | None = None) -> int:
         if not REQUEST_ID.fullmatch(request_id):
             raise CoclaError("invalid_request_id", "invalid request ID")
-        return self._wait(request_id, self._wait_timeout())
+        return self._wait(request_id, self._wait_timeout(), after)
 
-    def _wait(self, request_id: str, timeout: int) -> int:
+    def _wait(self, request_id: str, timeout: int, after: Callable[[dict], dict] | None = None) -> int:
+        """Print the reply when it arrives; after (the post-job steps) may extend it first."""
         result = self.broker.results / f"{request_id}.json"
         print(f"Waiting for {request_id}: {result}", file=sys.stderr, flush=True)
         deadline = time.monotonic() + timeout
@@ -422,6 +424,9 @@ class ReviewWorkflow:
                     reply = json.loads(payload)
                     if not isinstance(reply, dict):
                         raise CoclaError("invalid_result", "review result must be a JSON object")
+                    if after is not None:
+                        reply = after(reply)
+                        payload = json.dumps(reply, ensure_ascii=False, indent=2) + "\n"
                     print(payload, end="" if payload.endswith("\n") else "\n")
                     return 0 if reply.get("ok") is True else 1
         except (OSError, ValueError) as exc:

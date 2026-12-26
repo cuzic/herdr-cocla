@@ -115,6 +115,16 @@ def _parser() -> argparse.ArgumentParser:
     review_wait.add_argument("repo")
     review_wait.add_argument("model", choices=TARGETS, metavar="TARGET")
     review_wait.add_argument("request_id")
+    for command in (submit, review_wait):
+        steps = command.add_argument_group(
+            "after an implement job", "run by this process once the job passed the Git check (ADR-0008)",
+        )
+        steps.add_argument("--verify", action="append", default=[], metavar="CMD",
+                           help="run CMD in the worktree root; repeatable, stops at the first failure")
+        message = steps.add_mutually_exclusive_group()
+        message.add_argument("--commit-message", metavar="MSG", help="then git add -A and commit with MSG")
+        message.add_argument("--commit-message-file", type=Path, metavar="PATH", help="commit message from PATH")
+        steps.add_argument("--push", action="store_true", help="then push the branch to its upstream (no force)")
 
     job = json_option(sub.add_parser("job"))
     job_sub = job.add_subparsers(dest="job_command", required=True)
@@ -143,6 +153,31 @@ def _print(value, as_json: bool) -> None:
         print(json.dumps(value, ensure_ascii=False, indent=2))
     else:
         print(value)
+
+
+def _post_steps(args, repo: Path):
+    """The verify, commit and push steps the command line asks for, or None."""
+    message = args.commit_message
+    if args.commit_message_file is not None:
+        try:
+            message = args.commit_message_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise CoclaError("invalid_commit_message", f"cannot read {args.commit_message_file}: {exc}") from exc
+    if message is not None and not message.strip():
+        raise CoclaError("invalid_commit_message", "commit message is empty")
+    if args.push and message is None:
+        raise CoclaError("invalid_post_steps", "--push needs --commit-message or --commit-message-file")
+    if not args.verify and message is None:
+        return None
+    if getattr(args, "mode", "implement") != "implement":
+        raise CoclaError("invalid_post_steps", "--verify, --commit-message and --push need --mode implement")
+    try:
+        timeout = Config.load().verify_timeout_seconds
+    except (OSError, ValueError) as exc:
+        raise CoclaError("invalid_config", str(exc)) from exc
+    from .poststeps import apply
+
+    return lambda reply: apply(reply, repo, verify=args.verify, message=message, push=args.push, timeout=timeout)
 
 
 def _set_config(config: Config, key: str, raw: str) -> dict:
@@ -218,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
             from .review import ReviewWorkflow
 
             workflow = ReviewWorkflow(Path(args.repo), args.model)
+            after = _post_steps(args, workflow.broker.repo)
             if args.command == "submit":
                 def load_config() -> Config:
                     try:
@@ -234,8 +270,8 @@ def main(argv: list[str] | None = None) -> int:
                         "implement_disabled",
                         "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
                     )
-                return workflow.submit(args.task, service_factory, mode=args.mode)
-            return workflow.wait(args.request_id)
+                return workflow.submit(args.task, service_factory, mode=args.mode, after=after)
+            return workflow.wait(args.request_id, after)
         try:
             config = Config.load()
         except (OSError, ValueError) as exc:

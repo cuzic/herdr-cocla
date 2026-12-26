@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
+import json
 import os
+from contextlib import redirect_stderr, redirect_stdout
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -142,6 +145,16 @@ class LaunchTests(unittest.TestCase):
         prepared.assert_called_once_with(self.service, attach=False, reuse_broker=False)
         factory.assert_called_once_with()
         self.assertEqual(len(list(workflow.broker.inbox.glob("*.json"))), 2)
+
+    def test_wait_lets_post_job_steps_extend_the_printed_reply(self):
+        workflow = ReviewWorkflow(self.repo, "muse", directory=self.repo / "queue")
+        workflow.broker.results.mkdir(parents=True)
+        (workflow.broker.results / "review-0.json").write_text('{"id": "review-0", "ok": true}')
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(io.StringIO()):
+            code = workflow._wait("review-0", 0, lambda reply: {**reply, "ok": False, "verify": []})
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output.getvalue()), {"id": "review-0", "ok": False, "verify": []})
 
     def test_submit_without_factory_keeps_requiring_a_queue(self):
         workflow = ReviewWorkflow(self.repo, "muse", directory=self.repo / "queue")

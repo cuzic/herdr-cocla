@@ -141,7 +141,8 @@ herdr-cocla submit --mode implement /path/to/pr-worktree muse 'Implement ... Run
 - The result carries `git_check` (`head_before`, `head_after`, `violations`, and
   `files_changed` from `git status`), `files_changed_observed` on success, and the
   worker's own `verification` list of the commands it ran with their exit codes.
-- The client then reviews the diff, commits and pushes.
+- The client then reviews the diff, commits and pushes, or lets herdr-cocla do it with
+  fixed steps (below).
 - A Muse Code worker writes the implement result inside the worktree
   (`.herdr-cocla-<job_id>/result.json`), because its sandbox cannot write the jobs
   directory. herdr-cocla moves the file out and removes the directory before the Git check.
@@ -158,7 +159,34 @@ herdr-cocla submit --mode implement /path/to/pr-worktree muse 'Implement ... Run
 - Jobs may take up to `implement_timeout_seconds` (default 3600). Raise
   `HERDR_REVIEW_WAIT_SECONDS` for `submit` to wait that long, or use `wait`.
 
-See [ADR-0007](docs/adr/0007-implement-mode.md).
+### Verify, commit and push after the job
+
+```sh
+herdr-cocla submit --mode implement /path/to/pr-worktree codex 'Implement ...' \
+  --verify 'cargo fmt --check' --verify 'tools/heavy.sh cargo test -p ooxml-pptx' \
+  --commit-message-file msg.txt --push
+```
+
+These steps run in the `submit` (or `wait`) process itself, with your environment, and only
+after the job succeeded and passed the Git check:
+
+- `--verify CMD` (repeatable) runs each command with `sh -c` (`cmd` on Windows) in the worktree root and stops
+  at the first failure. The reply gets `verify: [{cmd, exit_code, duration_s, output_tail}]`
+  (last 40 lines). Each command may take `verify_timeout_seconds` (default 3600). The
+  worker's own `result.verification` is kept apart.
+- `--commit-message MSG` or `--commit-message-file PATH` then runs `git add -A` and commits
+  with the message as given, trailers included, and adds `commit: {sha, files}`. With no
+  changes it adds `commit: {no_changes: true, ...}`. It refuses to commit if HEAD or the
+  content differs from what the Git check saw, so pass formatters with `--check`.
+- `--push` (needs a commit message) pushes to the branch's upstream, or `push -u origin
+  BRANCH` without one, never forced. A rejected push is reported in `push: {ok, remote_ref,
+  error}`; nothing is pulled or merged.
+- Any failure sets `ok: false` and `post_steps_error`, exits 1, and leaves the worker's
+  changes uncommitted (or the commit local, if only the push failed).
+- If `submit` stops waiting (exit 3), pass the same options to `wait`.
+- Send one job at a time per worktree when using these steps.
+
+See [ADR-0007](docs/adr/0007-implement-mode.md) and [ADR-0008](docs/adr/0008-post-job-verify-commit-push.md).
 
 ## Quick start
 

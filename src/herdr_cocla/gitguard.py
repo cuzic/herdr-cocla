@@ -11,8 +11,10 @@ other branches are not violations.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .errors import CoclaError
@@ -27,12 +29,16 @@ SANDBOX_MARKER = ".tbh-sandbox-mountpoint."
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG")
 
 
-def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+def _git(
+    cwd: Path, *args: str, check: bool = True, timeout: int = 60, input: str | None = None,
+    env: dict | None = None,
+) -> subprocess.CompletedProcess:
     try:
         completed = subprocess.run(
             ["git", "-C", str(cwd), *args],
             capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
-            stdin=subprocess.DEVNULL, timeout=60, check=False,
+            stdin=subprocess.DEVNULL if input is None else None, input=input, timeout=timeout, check=False,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CoclaError("git_failed", f"git {args[0]} failed: {exc}") from exc
@@ -66,6 +72,32 @@ def changes(cwd: Path) -> list[dict]:
             index += 1
         result.append(item)
     return result
+
+
+def worktree_tree(cwd: Path) -> str:
+    """The tree `git add -A` would commit now, built in a copy of the index so the real one is untouched.
+
+    A copy keeps the index's file stamps and flags: only changed files are hashed, and the
+    tree matches what the real `git add -A` stages.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        index = Path(scratch) / "index"
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+        real = cwd / _git(cwd, "rev-parse", "--git-path", "index").stdout.strip()
+        if real.exists():
+            shutil.copyfile(real, index)
+        else:
+            _git(cwd, "read-tree", "HEAD", env=env)
+        _git(cwd, "add", "-A", env=env, timeout=600)
+        return _git(cwd, "write-tree", env=env).stdout.strip()
+
+
+def _try_worktree_tree(cwd: Path) -> str | None:
+    # Only post-job commits need it, and they refuse to commit without it: never fail the job.
+    try:
+        return worktree_tree(cwd)
+    except (CoclaError, OSError):
+        return None
 
 
 def remove_sandbox_residue(cwd: Path) -> list[str]:
@@ -155,4 +187,6 @@ def verify(cwd: Path, before: dict) -> dict:
         "sandbox_residue_removed": residue,
         "files_changed": sorted({item["path"] for item in observed}),
         "changes": observed,
+        # Content as checked, so a later commit can prove it commits exactly this (ADR-0008).
+        "worktree_tree": _try_worktree_tree(cwd) if not violations else None,
     }

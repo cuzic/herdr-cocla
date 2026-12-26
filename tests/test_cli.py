@@ -19,6 +19,32 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(output.getvalue().lstrip().startswith("{"))
 
+    def test_post_job_step_options_are_checked_before_submitting(self):
+        for args, code in (
+            (["--push"], "invalid_post_steps"),
+            (["--mode", "review", "--verify", "true"], "invalid_post_steps"),
+            (["--mode", "implement", "--commit-message", " "], "invalid_commit_message"),
+        ):
+            with self.subTest(args=args), patch("herdr_cocla.review.ReviewWorkflow") as workflow:
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    self.assertEqual(main(["submit", *args, ".", "muse", "task"]), 2)
+                self.assertIn(code, errors.getvalue())
+                workflow.return_value.submit.assert_not_called()
+
+    @patch("herdr_cocla.cli.Config.load", return_value=Config(implement_enabled=True, verify_timeout_seconds=7))
+    @patch("herdr_cocla.review.ReviewWorkflow")
+    def test_wait_hands_post_job_steps_to_the_reply(self, workflow, load):
+        workflow.return_value.wait.return_value = 0
+        with patch("herdr_cocla.poststeps.apply", return_value={"ok": True}) as applied:
+            self.assertEqual(main(["wait", "--verify", "cargo test", "--commit-message", "msg", "--push",
+                                   ".", "muse", "review-0"]), 0)
+            after = workflow.return_value.wait.call_args.args[1]
+            after({"ok": True})
+        applied.assert_called_once_with(
+            {"ok": True}, workflow.return_value.broker.repo, verify=["cargo test"], message="msg", push=True, timeout=7,
+        )
+
     def test_json_token_is_not_blindly_removed_from_an_option_value(self):
         errors = io.StringIO()
         with redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
