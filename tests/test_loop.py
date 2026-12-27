@@ -270,14 +270,31 @@ class LoopTests(unittest.TestCase):
         self.write_queue([self.task(name), self.task("t1", depends_on=["nope"]), self.task("t1")])
         report = loop.check(self.repo)
         self.assertFalse(report["ok"])
-        self.assertIn("repo-loop-k986-kanji-warnx-sonnet", report["problems"][name][0])
+        self.assertIn("repo-loop-k986-kanji-warnx-sonnet would be over 32", report["problems"][name][0])
         self.assertIn("at most 15 characters", report["problems"][name][0])
         self.assertIn("depends_on 'nope' is not a task id", report["problems"]["t1"])
         self.assertEqual(self.cocla.calls, [])
         loop.run_once(self.repo)
         self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.write_queue([1, self.task("t1", depends_on="t0"), self.task("t2", state="merged", spec="gone.md")])
+        report = loop.check(self.repo)
+        self.assertIn("0", report["problems"])
+        self.assertIn("depends_on must be a list", report["problems"]["t1"][0])
+        self.assertNotIn("t2", report["problems"])
         self.write_queue([self.task("t1")])
         self.assertEqual(loop.check(self.repo), {"ok": True, "tasks": 1, "problems": {}})
+
+    def test_a_long_put_off_is_told_to_the_owner_once(self):
+        loop.run_once(self.repo)  # t1 submitted
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        task = driver.queue["tasks"][0]
+        task["run"]["put_off_since"] = 0
+        with patch.object(loop.Driver, "notify") as notify:
+            driver.submitted(task, "muse", "implement", 1, {"ok": False, "error": {"code": "capacity"}})
+            driver.submitted(task, "muse", "implement", 1, {"ok": False, "error": {"code": "capacity"}})
+        self.assertEqual(notify.call_count, 1)
+        driver.submitted(task, "muse", "implement", 0, {"ok": True, "id": "r", "repo": str(self.repo)})
+        self.assertNotIn("put_off_since", task["run"])
 
     def test_a_task_without_an_id_or_a_half_written_queue_does_not_abort(self):
         self.write_queue([{"state": "todo", "spec": "docs/t1.md"}, self.task("t2")])

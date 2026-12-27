@@ -31,6 +31,7 @@ FALLBACK_CAUSES = {"rate_limit", "trust_prompt", "sandbox"}
 SEND_BACK_CAUSES = {"verify", "policy"}
 ACTIVE = {"running", "reviewing"}
 SPEC_BYTES = 60_000
+PUT_OFF_NOTICE = 3600
 
 
 def run_once(repo: Path) -> dict:
@@ -56,13 +57,21 @@ def check(repo: Path) -> dict:
     try:
         driver = Driver(repo, queue_path)
         tasks = driver.queue["tasks"]
-        ids = [t.get("id") for t in tasks]
+        if not isinstance(tasks, list):
+            raise TypeError("tasks is not a list")
+        ids = [t.get("id") for t in tasks if isinstance(t, dict)]
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise CoclaError("invalid_queue", f"{queue_path}: {exc}") from exc
     problems = {}
     for index, task in enumerate(tasks):
         found = []
+        if isinstance(task, dict) and task.get("state") in {"pr_open", "merged"}:
+            continue  # done: its spec may be gone
         try:
+            if not isinstance(task, dict):
+                raise TypeError("a task must be an object")
+            if not isinstance(task.get("depends_on", []), list):
+                raise TypeError("depends_on must be a list")
             if ids.count(task.get("id")) > 1:
                 found.append("the id is used by more than one task")
             found += [f"depends_on {dep!r} is not a task id" for dep in task.get("depends_on", []) if dep not in ids]
@@ -201,10 +210,14 @@ class Driver:
             return "the task needs targets and a review target"
         # Worker sessions are named <worktree folder>-<target>, at most 32 characters.
         folder = gitguard.worktree_path(self.repo, branch)[1].name
-        for target in [*task["targets"], task["review"]]:
-            if not NAME_RE.fullmatch(f"{folder}-{target}"):
-                return (f"the session for {target} would be {folder}-{target}, over 32 characters;"
-                        f" shorten the id to at most {31 - len(folder) + len(task['id']) - len(target)} characters")
+        targets = [*task["targets"], task["review"]]
+        bad = [f"{folder}-{t}" for t in targets if not NAME_RE.fullmatch(f"{folder}-{t}")]
+        if bad:
+            longest = 31 - len(folder) + len(task["id"]) - max(len(str(t)) for t in targets)
+            if not NAME_RE.fullmatch(f"{folder}-x") or longest < 1:
+                return (f"the session {bad[0]} is not a valid name (lowercase, digits, '_', '-', at most 32);"
+                        " the repository folder name or the target is the problem, not only the id")
+            return f"the session {bad[0]} would be over 32 characters; shorten the id to at most {longest} characters"
         if not (self.repo / task["spec"]).is_file():
             return f"spec {task['spec']} not found"
         return None
@@ -262,7 +275,14 @@ class Driver:
         if code_name and failure["cause"] == "busy":  # nothing was queued: try again next pass, no attempt used
             run.update(request=None, kind=kind)
             self.full = self.full or code_name == "capacity"
+            since = run.setdefault("put_off_since", int(time.time()))
+            if time.time() - since >= PUT_OFF_NOTICE and not run.get("put_off_noticed"):
+                run["put_off_noticed"] = True
+                self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {kind} put off for an hour:"
+                            f" {code_name}; stop idle workers (herdr-cocla jobs) to free a slot")
             return self.note(task, f"{kind} submit to {target} put off: {code_name}")
+        run.pop("put_off_since", None)
+        run.pop("put_off_noticed", None)
         task["attempts"] += kind == "implement"
         entry = {"at": _now(), "submitted": int(time.time()), "kind": kind, "target": target}
         task["history"].append(entry)
