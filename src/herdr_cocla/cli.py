@@ -469,7 +469,10 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     result = service.cancel_job(args.job_id)
             else:
+                from .review import cleanup_queues
+
                 result = service.cleanup()
+                result["queues_removed"] = cleanup_queues(service.config.retention_days)
         _print(result, args.json)
         return 0 if result.get("ok", True) else 1
     except (CoclaError, OSError) as exc:
