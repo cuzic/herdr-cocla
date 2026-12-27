@@ -44,6 +44,8 @@ class ReviewBroker:
             raise CoclaError("invalid_notify_terminal", "notification terminal must be a local address such as t22")
         self.session = session
         self.notify_terminal = notify_terminal
+        # Set when the broker stopped because a newer herdr-cocla was installed: the caller re-executes it.
+        self.upgraded = False
         self.hc = hc or HcClient()
         self.inbox = self.directory / "requests"
         self.results = self.directory / "results"
@@ -120,6 +122,13 @@ class ReviewBroker:
         raise CoclaError("cli_result_unknown", f"herdr-cocla returned no valid response (exit {child.returncode})")
 
     GONE_CHECK_SECONDS = 30
+
+    @staticmethod
+    def _installed_version() -> str | None:
+        try:
+            return version("herdr-cocla")
+        except (PackageNotFoundError, OSError, ValueError):
+            return None  # mid-reinstall, or a source checkout
 
     def _gone(self) -> str | None:
         """Why this broker has nothing left to serve: its repository or worker is gone."""
@@ -231,6 +240,11 @@ class ReviewBroker:
                             if time.monotonic() >= next_check:
                                 next_check = time.monotonic() + self.GONE_CHECK_SECONDS
                                 stop_reason = self._gone()
+                                installed = self._installed_version()
+                                if not stop_reason and runtime["version"] and installed and installed != runtime["version"]:
+                                    # Between jobs only: a delegate is synchronous, so none runs now.
+                                    stop_reason = "upgraded"
+                                    self.upgraded = True
                                 if stop_reason:
                                     # Waiters see the stopped broker and report broker_dead.
                                     print(f"Review broker stopping: {stop_reason}", file=sys.stderr, flush=True)
@@ -245,7 +259,7 @@ class ReviewBroker:
                     clean_stop = True
                 finally:
                     # The synchronous delegate has returned before the claim boundary is reached.
-                    publish_state("stopped" if clean_stop else "failed")
+                    publish_state(("restarting" if self.upgraded else "stopped") if clean_stop else "failed")
                     stop.unlink(missing_ok=True)
         except OSError as exc:
             raise CoclaError("broker_io_error", str(exc)) from exc

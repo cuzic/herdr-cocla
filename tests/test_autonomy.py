@@ -169,3 +169,80 @@ class UpstreamTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+try:
+    import watchdog  # noqa: F401
+    HAVE_WATCHDOG = True
+except ImportError:
+    HAVE_WATCHDOG = False
+
+
+class LiveUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.repo = Path(self.temp.name).resolve()
+        self.workflow = ReviewWorkflow(self.repo, "codex", directory=self.repo / "queue")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @unittest.skipUnless(HAVE_WATCHDOG, "needs watchdog")
+    def test_broker_stops_for_reexec_when_a_newer_version_is_installed(self):
+        broker = self.workflow.broker
+        broker.GONE_CHECK_SECONDS = 0
+        with patch("herdr_cocla.broker.version", return_value="1.0"), \
+             patch.object(broker, "_installed_version", return_value="1.1"), \
+             patch.object(broker, "_verify_session"), patch.object(broker, "_recover"):
+            broker.serve()
+        self.assertTrue(broker.upgraded)
+        binding = json.loads(broker.binding_file.read_text())
+        self.assertEqual((binding["state"], binding["stop_reason"]), ("restarting", "upgraded"))
+
+    @unittest.skipUnless(HAVE_WATCHDOG, "needs watchdog")
+    def test_same_version_keeps_serving_until_stopped(self):
+        broker = self.workflow.broker
+        broker.GONE_CHECK_SECONDS = 0
+        calls = []
+
+        def installed():
+            calls.append(1)
+            if len(calls) > 2:  # then ask it to stop the normal way
+                instance = json.loads(broker.binding_file.read_text())["instance"]
+                atomic_json(broker.stop_file(instance), {"instance": instance})
+            return "1.0"
+
+        with patch("herdr_cocla.broker.version", return_value="1.0"), \
+             patch.object(broker, "_installed_version", side_effect=installed), \
+             patch.object(broker, "_verify_session"), patch.object(broker, "_recover"):
+            broker.serve()
+        self.assertFalse(broker.upgraded)
+        self.assertEqual(json.loads(broker.binding_file.read_text())["state"], "stopped")
+
+    def test_a_restarting_broker_is_not_dead(self):
+        for path in (self.workflow.broker.inbox, self.workflow.broker.results):
+            path.mkdir(parents=True, exist_ok=True)
+        atomic_json(self.workflow.broker.inbox / "review-0.json", {"id": "review-0", "task": "x"})
+        atomic_json(self.workflow.broker.binding_file, {"state": "restarting"})
+        self.assertEqual(self.workflow.request_state("review-0")["state"], "queued")
+        atomic_json(self.workflow.broker.binding_file, {"state": "stopped"})
+        self.assertEqual(self.workflow.request_state("review-0")["state"], "broker_dead")
+
+    def test_restart_all_restarts_running_brokers_and_skips_the_rest(self):
+        from herdr_cocla import review
+
+        home = self.repo / "home"
+        for name, repo, running in (("a-codex", self.repo, True), ("b-muse", self.repo, False),
+                                    ("c-opus", self.repo / "gone", True)):
+            queue = home / "herdr-cocla-reviews" / name
+            queue.mkdir(parents=True)
+            atomic_json(queue / ".broker-binding.json", {"repo": str(repo), "session": name})
+            (queue / ("running" if running else "idle")).touch()
+        with patch.object(review.Path, "home", return_value=home), \
+             patch.object(review.ReviewBroker, "is_running", lambda broker: (broker.directory / "running").exists()), \
+             patch.object(review.ReviewWorkflow, "restart", return_value={"ok": True, "broker_terminal": "t9"}) as restarted:
+            result = review.restart_all(Mock(), timeout=1)
+        self.assertTrue(result["ok"])
+        self.assertEqual([entry.get("result", entry.get("broker_terminal")) for entry in result["queues"]],
+                         ["t9", "not_running", "repo_missing: use herdr-cocla stop"])
+        restarted.assert_called_once()

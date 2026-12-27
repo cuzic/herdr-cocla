@@ -156,8 +156,10 @@ herdr-cocla submit --mode implement /path/to/pr-worktree muse 'Implement ... Run
   `.tbh-sandbox-mountpoint.*` markers at the worktree root. herdr-cocla removes such
   untracked marker-only directories before the clean check and before the Git check, and
   lists them in `sandbox_residue_removed`.
-- After reinstalling herdr-cocla, restart running brokers (`herdr-cocla broker-restart
-  REPO TARGET`); a broker keeps the code it started with.
+- After reinstalling herdr-cocla, running brokers switch to it by themselves: within 30 s,
+  between jobs, each re-executes itself in its terminal with the same arguments (brokers
+  from 0.5.0 on; restart older ones once). `herdr-cocla broker-restart --all` restarts every
+  running broker at once. Every other command already runs the installed code.
 - Jobs may take up to `implement_timeout_seconds` (default 3600). Raise
   `HERDR_REVIEW_WAIT_SECONDS` for `submit` to wait that long, or use `wait`.
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -77,6 +78,8 @@ def _parser() -> argparse.ArgumentParser:
     restart.add_argument("--directory", type=Path)
     restart.add_argument("--session")
     restart.add_argument("--timeout", type=float, default=60)
+    restart.add_argument("--all", action="store_true",
+                         help="restart every running broker under ~/herdr-cocla-reviews (REPO and TARGET are ignored)")
 
     launch = json_option(sub.add_parser(
         "launch",
@@ -324,10 +327,16 @@ def main(argv: list[str] | None = None) -> int:
 
             from .hc import HcClient
 
-            ReviewBroker(
+            broker = ReviewBroker(
                 args.directory, args.repo, args.session,
                 notify_terminal=args.notify_terminal, hc=HcClient(config.hc_command),
-            ).serve(ready_file=args.ready_file)
+            )
+            broker.serve(ready_file=args.ready_file)
+            if broker.upgraded:
+                # Same terminal and arguments, new code; the lock was released when serve returned.
+                print("Review broker restarting with the newly installed herdr-cocla", file=sys.stderr, flush=True)
+                sys.stdout.flush()
+                os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
             return 0
         elif args.command == "config":
             result = (
@@ -337,6 +346,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             service = CoclaService(state_dir(), config)
+            if args.command == "broker-restart" and args.all:
+                from .review import restart_all
+
+                result = restart_all(service, timeout=args.timeout)
+                _print(result, args.json)
+                return 0 if result["ok"] else 1
             if args.command == "broker-restart":
                 from .review import ReviewWorkflow
 
