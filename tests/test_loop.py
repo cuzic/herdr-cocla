@@ -26,12 +26,15 @@ class FakeCocla:
         self.count = 0
         self.submit_errors = []  # error codes for the next submits
         self.stop_fails = False
+        self.jobs = {}  # job get replies by job id
 
     def __call__(self, *args, env=None):
         self.calls.append(args)
         command = args[0]
         if command == "submit" and self.submit_errors:
             return 1, {"ok": False, "error": {"code": self.submit_errors.pop(0), "message": "x"}}
+        if command == "job":
+            return 0, self.jobs[args[2]] if args[1] == "get" else {"ok": True}
         if command == "stop" and self.stop_fails:
             return 1, {"ok": False, "state": "stop_pending"}
         if command == "submit":
@@ -135,6 +138,36 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "loop-t1"), "work")
         self.assertIn("--remove-worktree", self.cocla.commands("stop")[-1])
         self.assertFalse(any("merge" in call for call in self.gh))
+
+    def test_a_late_result_after_unknown_delivery_is_continued_not_thrown_away(self):
+        loop.run_once(self.repo)
+        lost = (1, {"ok": False, "job_id": "j1", "error": {"code": "interrupted_unknown"},
+                    "failure": {"cause": "timeout", "retryable": True}}, None)
+        self.cocla.replies.append(lost)
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["run"]["late_job"], "j1")
+        self.cocla.jobs["j1"] = {"ok": True, "request": {"state": "interrupted_unknown"}, "result": None}
+        loop.run_once(self.repo)  # still waiting: nothing submitted, nothing stopped
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
+        self.assertEqual(self.cocla.commands("stop"), [])
+        self.cocla.jobs["j1"] = {"ok": True, "request": {"state": "finished"}, "result": {
+            "status": "completed", "summary": "made it linear", "git_check": {"ok": True}}}
+        loop.run_once(self.repo)
+        again = self.cocla.commands("submit")[-1]
+        self.assertEqual(again[again.index("--continue-from") + 1], "j1")
+        self.assertIn("made it linear", again[-1])
+        self.assertNotIn("late_job", self.queue()["tasks"][0]["run"])
+
+    def test_a_late_result_that_never_comes_is_retried_after_the_wait(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "job_id": "j1", "error": {"code": "interrupted_unknown"}}, None))
+        loop.run_once(self.repo)
+        self.cocla.jobs["j1"] = {"ok": True, "request": {"state": "interrupted_unknown"}, "result": None}
+        with patch("herdr_cocla.loop.time.time", return_value=__import__("time").time() + loop.LATE_RESULT_WAIT + 1):
+            loop.run_once(self.repo)
+        again = self.cocla.commands("submit")[-1]
+        self.assertNotIn("--continue-from", again)
+        self.assertTrue(self.cocla.commands("stop"))  # stopped before the reset
 
     def test_a_worker_is_stopped_before_its_worktree_is_reset(self):
         # f696: delivery unknown, the worker kept writing; the retry must not reset under it.

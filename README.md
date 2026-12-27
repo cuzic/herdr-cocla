@@ -277,7 +277,9 @@ pushed and opened as a pull request. The driver never merges.
 A failed verify or a protect violation goes back to the same worker on its changes; a rate
 limit, trust prompt or sandbox block moves to the next target, as does the same failure three
 times; eight attempts, or every target used, make the task `failed`. `needs_input` makes it
-`blocked_owner`. Both are written to `.loop/owner-inbox.md` and sent to `$HERDR_LOOP_NOTIFY`
+`blocked_owner`. When a job's delivery is unknown (for example hc restarted mid-send), the
+driver waits up to two hours for the worker's late result and, if it completed, asks the same
+worker to finish from it rather than starting over. Both are written to `.loop/owner-inbox.md` and sent to `$HERDR_LOOP_NOTIFY`
 (a command; the message is its last argument). Set the task's `state` back to `todo` in
 `.loop/state.json` to retry it.
 `.loop/STOP` or `~/handoffs/STOP` stops new submissions, at most 12 go out an hour

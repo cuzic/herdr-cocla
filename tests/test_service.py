@@ -291,6 +291,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["jobs"][0]["state"], "interrupted_unknown")
         self.assertEqual(self.fake.sent, [])
 
+    def test_recover_takes_a_late_result_after_unknown_delivery(self):
+        job_id = str(__import__("uuid").uuid4())
+        directory = self.service.jobs / job_id
+        directory.mkdir()
+        atomic_json(directory / "request.json", {"job_id": job_id, "terminal": self.session["terminal"],
+                                                 "state": "interrupted_unknown", "core_generation": {"pid": 999}})
+        self.assertFalse(self.service.recover_jobs(job_id)["jobs"][0]["changed"])  # nothing yet
+        atomic_json(directory / "result.json", {"protocol_version": 1, "job_id": job_id, "status": "completed",
+                                                "summary": "late", "findings": [], "questions": [],
+                                                "files_changed": [], "verification": []})
+        self.assertEqual(self.service.recover_jobs(job_id)["jobs"][0]["state"], "finished")
+        self.assertEqual(self.service.get_job(job_id)["result"]["summary"], "late")
+
     def test_recover_skips_job_with_live_terminal_lock(self):
         job_id = str(__import__("uuid").uuid4())
         directory = self.service.jobs / job_id
