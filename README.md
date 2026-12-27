@@ -251,7 +251,7 @@ See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-j
 
 `herdr-cocla loop REPO --once` makes one pass over `REPO/.loop/queue.json` and exits; run it
 from a systemd user timer every 5 minutes (`docs/systemd/`). Each task is implemented in its
-own worktree by its first target, checked by the driver itself (`verify`, `protect`,
+own worktree (branch `loop-<id>`) by its first target, checked by the driver itself (`verify`, `protect`,
 `allowed_paths`, fewer Rust `#[test]` functions), committed, reviewed read-only by `review`,
 pushed and opened as a pull request. The driver never merges.
 

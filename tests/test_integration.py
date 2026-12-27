@@ -93,8 +93,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(task["state"], "pr_open", json.dumps(task, indent=2))
         self.assertEqual(states, ["running", "reviewing", "pr_open"])
         self.assertEqual(task["pr"], "https://example.invalid/pr/7")
-        self.assertEqual(git(self.origin, "show", "w1:feature.txt"), "done")
-        self.assertFalse((self.repo / ".worktrees" / "repo-w1").exists())  # stop --remove-worktree
+        self.assertEqual(git(self.origin, "show", "loop-w1:feature.txt"), "done")
+        self.assertFalse((self.repo / ".worktrees" / "repo-loop-w1").exists())  # stop --remove-worktree
 
 
 if __name__ == "__main__":

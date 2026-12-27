@@ -124,7 +124,7 @@ class LoopTests(unittest.TestCase):
         loop.run_once(self.repo)
         task = self.queue()["tasks"][0]
         self.assertEqual((task["state"], task["pr"]), ("pr_open", "https://example.invalid/pr/1"))
-        self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "t1"), "work")
+        self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "loop-t1"), "work")
         self.assertIn("--remove-worktree", self.cocla.commands("stop")[-1])
         self.assertFalse(any("merge" in call for call in self.gh))
 
@@ -218,6 +218,33 @@ class LoopTests(unittest.TestCase):
         (self.repo / ".loop" / "STOP").unlink()
         loop.run_once(self.repo)
         self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "codex"])
+
+
+    def test_review_fixes(self):
+        # A non-worktree folder at the worktree path is never reset (it would reset the checkout).
+        loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertEqual(task["run"]["branch"], "loop-t1")
+        # broker died and the request could not be withdrawn: the owner decides.
+        self.cocla.replies.append((4, {"ok": False, "state": "broker_dead", "job_id": "j1"}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
+
+    def test_owner_edits_during_a_pass_survive(self):
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        on_disk = self.queue()
+        on_disk["tasks"].append(self.task("t9"))
+        (self.repo / ".loop" / "queue.json").write_text(json.dumps(on_disk))
+        driver.queue["tasks"][0]["state"] = "blocked_owner"
+        driver.save()
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "todo"])
+
+    def test_a_reserved_or_existing_branch_is_refused(self):
+        git(self.repo, "branch", "loop-t1")
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.assertEqual(self.cocla.calls, [])
 
 
 if __name__ == "__main__":

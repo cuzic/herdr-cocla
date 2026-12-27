@@ -5,6 +5,7 @@ task's verify itself (through wait's post-job steps), and opens pull requests. I
 """
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from . import gitguard
 from .errors import CoclaError
+from .failures import classify
 from .poststeps import OUTPUT_TAIL_LINES, pattern_regex
 
 MAX_ATTEMPTS = 8
@@ -72,13 +74,23 @@ class Driver:
         self.repo = repo
         self.queue_path = queue_path
         self.queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        self.saved = copy.deepcopy(self.queue)
         self.actions: list[str] = []
 
     # ---- queue file ------------------------------------------------------------------
     def save(self) -> None:
+        """Write what this pass changed into the file as it is now, keeping the owner's edits meanwhile."""
+        current = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        before = {t.get("id"): t for t in self.saved.get("tasks", [])}
+        mine = {t.get("id"): t for t in self.queue.get("tasks", []) if t != before.get(t.get("id"))}
+        current["tasks"] = [mine.get(t.get("id"), t) for t in current.get("tasks", [])]
+        for key in ("consecutive_failed", "halted"):
+            if self.queue.get(key) != self.saved.get(key):
+                current[key] = self.queue[key]
         temp = self.queue_path.with_name(f".queue.{os.getpid()}.tmp")
-        temp.write_text(json.dumps(self.queue, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temp.replace(self.queue_path)
+        self.saved = copy.deepcopy(self.queue)
 
     def note(self, task: dict, message: str) -> None:
         self.actions.append(f"{task['id']}: {message}")
@@ -102,6 +114,8 @@ class Driver:
                     self.check_pr(task)
             except CoclaError as exc:
                 self.stop_task(task, "failed", f"{exc.code}: {exc.message}")
+            except (KeyError, TypeError, ValueError, IndexError) as exc:
+                self.stop_task(task, "blocked_owner", f"malformed task entry: {exc!r}")
             self.save()
         stopped = self.stop_reason()
         for task in tasks:
@@ -116,6 +130,8 @@ class Driver:
                 self.start(task)
             except CoclaError as exc:
                 self.stop_task(task, "failed", f"{exc.code}: {exc.message}")
+            except (KeyError, TypeError, ValueError, IndexError) as exc:
+                self.stop_task(task, "blocked_owner", f"malformed task entry: {exc!r}")
             self.save()
         return {"ok": True, "actions": self.actions, "stopped": stopped}
 
@@ -143,8 +159,13 @@ class Driver:
             except CoclaError:
                 self.stop_task(task, "blocked_owner", f"not a path pattern in protect/allowed_paths: {pattern!r}")
                 return
-        if not gitguard.WORKTREE_NAME.fullmatch(task["id"]):
-            self.stop_task(task, "blocked_owner", "the task id must be a worktree name ([a-z0-9][a-z0-9_-]*)")
+        branch = f"loop-{task['id']}"  # never main or someone's branch
+        if not gitguard.WORKTREE_NAME.fullmatch(branch):
+            self.stop_task(task, "blocked_owner", "the task id must be [a-z0-9][a-z0-9_-]*, at most 26 characters")
+            return
+        if not task.get("run") and _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+                                        self.repo).stdout:
+            self.stop_task(task, "blocked_owner", f"branch {branch} exists but this task never ran; remove it")
             return
         if not task.get("targets") or not task.get("review"):
             self.stop_task(task, "blocked_owner", "the task needs targets and a review target")
@@ -156,19 +177,23 @@ class Driver:
         head = _run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], self.repo).stdout.strip()
         base = self.queue.get("base") or head.removeprefix("origin/") or "main"
         task.update(state="running", attempts=0, history=task.get("history") or [])
-        task["run"] = {"target": 0, "base": base, "base_ref": f"origin/{base}" if head else base,
+        task["run"] = {"target": 0, "branch": branch, "base": base, "base_ref": f"origin/{base}" if head else base,
                        "continue_job": None, "feedback": None, "targets_used": []}
         self.submit_implement(task)
 
     def submit_implement(self, task: dict) -> None:
         run = task["run"]
         target = task["targets"][run["target"]]
-        worktree = gitguard.worktree_path(self.repo, task["id"])[1]
+        branch = run["branch"]
+        worktree = gitguard.worktree_path(self.repo, branch)[1]
         if not run["continue_job"] and worktree.exists():
+            top = _run(["git", "rev-parse", "--show-toplevel"], worktree).stdout.strip()
+            if not top or Path(top).resolve() != worktree.resolve():
+                raise CoclaError("worktree_conflict", f"{worktree} is not a worktree of its own; not resetting it")
             _run(["git", "reset", "-q", "--hard"], worktree)  # a failed attempt's leftovers; the loop owns it
             _run(["git", "clean", "-qfd"], worktree)
-        args = ["submit", str(self.repo), target, "--mode", "implement", "--worktree", task["id"], "--no-wait"]
-        if not worktree.exists() and not _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{task['id']}"],
+        args = ["submit", str(self.repo), target, "--mode", "implement", "--worktree", branch, "--no-wait"]
+        if not worktree.exists() and not _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                               self.repo).stdout:
             args += ["--base", run["base_ref"]]
         if run["continue_job"]:
@@ -192,14 +217,19 @@ class Driver:
         entry = {"at": _now(), "submitted": int(time.time()), "kind": kind, "target": target}
         task["history"].append(entry)
         if code != 0 or not reply.get("ok"):
-            entry["cause"] = (reply.get("error") or {}).get("code", "submit_failed")
+            code_name = (reply.get("error") or {}).get("code", "submit_failed")
+            failure = classify(code_name)
+            entry["cause"] = failure["cause"] if failure["cause"] != "error" else code_name
             run.update(request=None, kind=kind)
-            self.note(task, f"{kind} submit to {target} failed: {entry['cause']}")
+            self.note(task, f"{kind} submit to {target} failed: {code_name}")
+            if code_name == "cli_result_unknown":  # it may have been queued: do not send it twice
+                return self.stop_task(task, "blocked_owner", f"{kind} submit to {target} gave no answer; check the"
+                                      f" queue of {run.get('worktree') or self.repo} before setting the task to todo")
             if kind == "review":  # submitted again on the next pass
                 if self.same_failures(task) >= SAME_FAILURE_LIMIT:
                     self.stop_task(task, "failed", f"review submit failed: {entry['cause']}")
                 return
-            return self.failed_attempt(task, {"cause": entry["cause"], "retryable": True}, reply)
+            return self.failed_attempt(task, {**failure, "cause": entry["cause"]}, reply)
         run.update(request=reply["id"], wait_repo=reply["repo"], wait_target=target, kind=kind)
         run.setdefault("worktree", reply["repo"])
         if target not in run["targets_used"]:
@@ -238,14 +268,18 @@ class Driver:
         if code == 3:
             return  # still running
         if code == 4:  # no broker: withdraw it so a later submit does not run twice
-            _cli("cancel", run["wait_repo"], run["wait_target"], run["request"])
+            _, cancelled = _cli("cancel", run["wait_repo"], run["wait_target"], run["request"])
+            if not cancelled.get("withdrawn"):  # it may have run, or still be running
+                job = reply.get("job_id")
+                return self.stop_task(task, "blocked_owner", f"the broker died and request {run['request']} could"
+                                      f" not be withdrawn; check herdr-cocla job get {job} before setting it to todo")
         run["request"] = None
         if run["kind"] == "review":
             return self.reviewed(task, reply)
         if reply.get("ok") is True:
             run.update(continue_job=None, feedback=None, worktree=run["wait_repo"])
             self.note(task, f"verified and committed {(reply.get('commit') or {}).get('sha')}")
-            return self.submit_review(task)
+            return self.later_or_now(task, "review")
         self.failed_attempt(task, reply.get("failure") or {"cause": "error", "retryable": True}, reply)
 
     def reviewed(self, task: dict, reply: dict) -> None:
@@ -254,7 +288,7 @@ class Driver:
             task["history"][-1]["cause"] = f"review_{failure.get('cause')}"
             if not failure.get("retryable") or self.same_failures(task) >= SAME_FAILURE_LIMIT:
                 return self.stop_task(task, "failed", f"review by {task['review']} failed: {failure.get('cause')}")
-            return self.submit_review(task)
+            return self.later_or_now(task, "review")
         findings = (reply.get("result") or {}).get("findings") or []
         blocking = [f for f in findings if isinstance(f, dict) and str(f.get("severity", "")).upper() in {"P0", "P1"}]
         if blocking:
@@ -292,10 +326,14 @@ class Driver:
             run["target"] += 1
             if run["target"] >= len(task["targets"]):
                 return self.stop_task(task, "failed", "every target failed")
-        run.update(request=None, kind="implement")
-        task["state"] = "running"
-        if not self.blocked():  # else submitted on a later pass
-            self.submit_implement(task)
+        self.later_or_now(task, "implement")
+
+    def later_or_now(self, task: dict, kind: str) -> None:
+        """Submit now, or leave it to a later pass while STOP or the hourly limit holds."""
+        task["run"].update(request=None, kind=kind)
+        task["state"] = "running" if kind == "implement" else "reviewing"
+        if not self.blocked():
+            self.submit_implement(task) if kind == "implement" else self.submit_review(task)
 
     def blocked(self) -> bool:
         return bool(self.stop_reason()) or self.submissions_last_hour() >= int(
@@ -341,14 +379,14 @@ class Driver:
     def open_pr(self, task: dict, review: dict) -> None:
         run = task["run"]
         worktree = Path(run["worktree"])
-        pushed = _run(["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{task['id']}"], worktree)
+        pushed = _run(["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{run['branch']}"], worktree)
         if pushed.returncode != 0:
             return self.stop_task(task, "failed", f"push failed: {pushed.stderr[-1000:]}")
         summary = (review.get("result") or {}).get("summary") or ""
         body = (f"Task {task['id']} ({task['spec']}), by herdr-cocla loop.\n\nImplemented by:"
                 f" {', '.join(t for t in run['targets_used'] if t != task['review'])}."
                 f" Verify: `{task.get('verify') or 'none'}`.\n\nReview by {task['review']}:\n{summary}\n")
-        created = _run(["gh", "pr", "create", "--base", run["base"], "--head", task["id"],
+        created = _run(["gh", "pr", "create", "--base", run["base"], "--head", run["branch"],
                         "--title", f"{task['id']}: {self.title(task)}", "--body", body], worktree)
         if created.returncode != 0:
             return self.stop_task(task, "failed", f"gh pr create failed: {created.stderr[-1000:]}")

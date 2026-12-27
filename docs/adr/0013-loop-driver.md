@@ -34,10 +34,10 @@
 
 1. 着手するときに、次を確かめる。満たさなければ blocked_owner にする。
    - protect / allowed_paths がパスのパターンであること。文章は不可。
-   - id が worktree 名として使えること。
+   - id が worktree 名として使えること。ブランチは `loop-ID` で、main や他人のブランチには push しない。ブランチ `loop-ID` が既にあるのに、このタスクが一度も走っていなければ止める。
    - targets と review が指定されていること。
    - spec が存在すること。
-2. `git fetch` してから、`submit --mode implement --worktree ID --base origin/<既定ブランチ> --no-wait` で targets の先頭に依頼する。
+2. `git fetch` してから、`submit --mode implement --worktree loop-ID --base origin/<既定ブランチ> --no-wait` で targets の先頭に依頼する。
    - spec の本文（60 KB まで）をプロンプトに入れる。
 3. `wait` には次を付ける。
    - `--protect`
@@ -50,7 +50,7 @@
 4. verify が通ると、その場で commit する。続けて review target に、読み取り専用のレビュー（`git diff origin/<base>...HEAD`）を依頼する。
    - 指摘には severity（P0〜P3）を付けるよう頼む。
    - P0 / P1 があれば、指摘を添えて同じ AI に新しい implement を送る。commit 済みなので worktree はきれいで、`--continue-from` は要らない。
-5. レビューが通ったら、ブランチを `git push -u origin HEAD:refs/heads/ID` し、`gh pr create` で PR を作る。**マージはしない。**
+5. レビューが通ったら、ブランチを `git push -u origin HEAD:refs/heads/loop-ID` し、`gh pr create` で PR を作る。**マージはしない。**
    - その後、使った worker を `stop` する。最後の一つには `--remove-worktree` を付ける。
 
 失敗の扱い（ADR-0012 の `failure.cause` を使う）:
@@ -59,8 +59,9 @@
   - 同じ AI に、失敗の出力または違反の一覧を添えて差し戻す。
   - Git の検査を通っていれば `--continue-from` で、変更を残したまま続けさせる。
 - rate_limit / trust_prompt / sandbox → targets の次の AI に回す。
+- broker が死んで依頼を取り下げられなかったとき（ジョブが走ったかもしれない）は、二重実行を避けて blocked_owner にする。submit の応答が読めなかったときも同じ。
 - その他の retryable → 同じ AI でやり直す。
-  - その前に、worktree を `git reset --hard` と `git clean -fd` で戻す。この worktree はループ専用。
+  - その前に、worktree を `git reset --hard` と `git clean -fd` で戻す。この worktree はループ専用。そのフォルダが独立した worktree でなければ（親のチェックアウトを巻き込むので）戻さずに failed にする。
 - 同じ AI で同じ cause が 3 回続いたら、次の AI に回す。
 - targets を使い切るか、implement が 8 回になったら failed にする。
 - needs_input は blocked_owner にし、worker の質問を owner-inbox に書く。
@@ -90,7 +91,7 @@
   - blocked_owner
   - failed
 - 通知のうち hc label はやめた。systemd から動くドライバには自分の端末がない。通知は `HERDR_LOOP_NOTIFY`（コマンドの最後の引数にメッセージ）と owner-inbox で行う。
-- queue.json はドライバが書き換えるが、commit はしない。commit するかはオーナーが決める。worktree は origin のブランチから作るので、作業中のチェックアウトが汚れていても構わない。
+- queue.json はドライバが書き換えるが、commit はしない。保存のたびにファイルを読み直し、この周で変えたタスクと `consecutive_failed` / `halted` だけを書き戻すので、周の途中のオーナーの編集は残る。commit するかはオーナーが決める。worktree は origin のブランチから作るので、作業中のチェックアウトが汚れていても構わない。
 - verify の PATH: timer の PATH は細い。次の二つで対応する。
   - queue.json（全体）とタスクに `env` を書ける。`$VAR` と `${VAR}` を展開する。例: `{"PATH": "$HOME/.cargo/bin:$PATH"}`。
   - 例の unit は、ログインシェル（`bash -lc`）で起動する。
