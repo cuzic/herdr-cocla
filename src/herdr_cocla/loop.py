@@ -32,6 +32,8 @@ SEND_BACK_CAUSES = {"verify", "policy"}
 ACTIVE = {"running", "reviewing"}
 SPEC_BYTES = 60_000
 PUT_OFF_NOTICE = 3600
+TASK_STATE_KEYS = ("state", "attempts", "history", "run", "reason", "pr")
+QUEUE_STATE_KEYS = ("consecutive_failed", "halted")
 
 
 def run_once(repo: Path) -> dict:
@@ -72,6 +74,8 @@ def check(repo: Path) -> dict:
                 raise TypeError("a task must be an object")
             if not isinstance(task.get("depends_on", []), list):
                 raise TypeError("depends_on must be a list")
+            if not isinstance(task.get("id"), str):
+                raise TypeError("the id must be a string")
             if ids.count(task.get("id")) > 1:
                 found.append("the id is used by more than one task")
             found += [f"depends_on {dep!r} is not a task id" for dep in task.get("depends_on", []) if dep not in ids]
@@ -111,30 +115,82 @@ class Driver:
     def __init__(self, repo: Path, queue_path: Path):
         self.repo = repo
         self.queue_path = queue_path
+        self.state_path = queue_path.with_name("state.json")
         self.queue = json.loads(queue_path.read_text(encoding="utf-8"))
+        state = self.read_state()
+        if state is not None:  # else the first pass moves the state found in queue.json into state.json
+            for key in QUEUE_STATE_KEYS:
+                self.queue.pop(key, None)
+                if key in state:
+                    self.queue[key] = state[key]
+            for task in self.queue.get("tasks", []):
+                if isinstance(task, dict) and isinstance(task.get("id"), str) and task["id"] in state["tasks"]:
+                    for key in TASK_STATE_KEYS:
+                        task.pop(key, None)
+                    task.update(state["tasks"][task["id"]])
         self.saved = copy.deepcopy(self.queue)
         self.actions: list[str] = []
         self.full = False  # max_live_workers reached: nothing more goes out this pass
 
-    # ---- queue file ------------------------------------------------------------------
-    def save(self) -> None:
-        """Write what this pass changed into the file as it is now, keeping the owner's edits meanwhile."""
+    # ---- state file ------------------------------------------------------------------
+    # queue.json is the owner's, tracked in Git; the driver writes only state.json, kept out of Git,
+    # so pulling a merged queue change never conflicts with the loop's progress.
+    def read_state(self) -> dict | None:
         try:
-            current = json.loads(self.queue_path.read_text(encoding="utf-8"))
-            if not isinstance(current.get("tasks"), list):
-                raise ValueError("no tasks list")
-        except (OSError, ValueError, AttributeError):  # mid-edit: keep this pass's view, never lose a request ID
-            current = copy.deepcopy(self.queue)
-        before = {t.get("id"): t for t in self.saved.get("tasks", [])}
-        mine = {t.get("id"): t for t in self.queue.get("tasks", []) if t != before.get(t.get("id"))}
-        current["tasks"] = [mine.get(t.get("id"), t) for t in current.get("tasks", [])]
-        for key in ("consecutive_failed", "halted"):
-            if self.queue.get(key) != self.saved.get(key):
-                current[key] = self.queue[key]
-        temp = self.queue_path.with_name(f".queue.{os.getpid()}.tmp")
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise CoclaError("invalid_state", f"{self.state_path}: {exc}; fix or remove it") from exc
+        if not isinstance(state, dict) or not isinstance(state.get("tasks"), dict):
+            raise CoclaError("invalid_state", f"{self.state_path}: no tasks object; fix or remove it")
+        return state
+
+    @staticmethod
+    def task_state(task: dict) -> dict:
+        return {key: task[key] for key in TASK_STATE_KEYS if key in task}
+
+    def save(self) -> None:
+        """Write what this pass changed into state.json as it is now, keeping the owner's edits meanwhile."""
+        try:
+            current = self.read_state()
+        except CoclaError:  # mid-edit: keep this pass's view, never lose a request ID
+            current = None
+        fresh = current is None
+        if fresh:
+            current = {"tasks": {}}
+        before = {t.get("id"): t for t in self.saved.get("tasks", []) if isinstance(t, dict)}
+        for task in self.queue.get("tasks", []):
+            if isinstance(task, dict) and isinstance(task.get("id"), str) and (task != before.get(task["id"])
+                                                              or task["id"] not in current["tasks"]):
+                current["tasks"][task["id"]] = self.task_state(task)
+        for key in QUEUE_STATE_KEYS:
+            if self.queue.get(key) != self.saved.get(key) or (key in self.queue and key not in current):
+                if key in self.queue:
+                    current[key] = self.queue[key]
+                else:
+                    current.pop(key, None)
+        temp = self.state_path.with_name(f".state.{os.getpid()}.tmp")
         temp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temp.replace(self.queue_path)
+        temp.replace(self.state_path)
         self.saved = copy.deepcopy(self.queue)
+        if fresh:  # after the write: a git failure here must not lose a request ID
+            try:
+                self.exclude_state()
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    def exclude_state(self) -> None:
+        common = _run(["git", "rev-parse", "--git-common-dir"], self.repo).stdout.strip()
+        if not common:
+            return
+        exclude = (self.repo / common) / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+        missing = [line for line in ("/.loop/state.json", "/.loop/.lock", "/.loop/owner-inbox.md") if line not in lines]
+        if missing:
+            with exclude.open("a", encoding="utf-8") as handle:
+                handle.write(("\n" if lines and lines[-1] else "") + "\n".join(missing) + "\n")
 
     def note(self, task: dict, message: str) -> None:
         self.actions.append(f"{task.get('id', '?')}: {message}")
@@ -150,6 +206,10 @@ class Driver:
     # ---- the pass ----------------------------------------------------------------------
     def run(self) -> dict:
         tasks = self.queue.setdefault("tasks", [])
+        nameless = [t for t in tasks if not isinstance(t, dict) or not isinstance(t.get("id"), str)]
+        if nameless:  # its state could not be kept: skip it (loop --check reports it)
+            self.actions.append(f"{len(nameless)} task(s) without an id skipped")
+        tasks = [t for t in tasks if t not in nameless]
         for task in tasks:
             try:
                 if task.get("state") in ACTIVE:
@@ -292,7 +352,7 @@ class Driver:
             self.note(task, f"{kind} submit to {target} failed: {code_name}")
             if code_name == "cli_result_unknown":  # it may have been queued: do not send it twice
                 return self.stop_task(task, "blocked_owner", f"{kind} submit to {target} gave no answer; check the"
-                                      f" queue of {run.get('worktree') or self.repo} before setting the task to todo")
+                                      f" queue of {run.get('worktree') or self.repo} before setting the task to todo in .loop/state.json")
             if kind == "review":  # submitted again on the next pass
                 if self.same_failures(task) >= SAME_FAILURE_LIMIT:
                     self.stop_task(task, "failed", f"review submit failed: {entry['cause']}")
@@ -340,7 +400,7 @@ class Driver:
             if not cancelled.get("withdrawn"):  # it may have run, or still be running
                 job = reply.get("job_id")
                 return self.stop_task(task, "blocked_owner", f"the broker died and request {run['request']} could"
-                                      f" not be withdrawn; check herdr-cocla job get {job} before setting it to todo")
+                                      f" not be withdrawn; check herdr-cocla job get {job} before setting it to todo in .loop/state.json")
         run["request"] = None
         if run["kind"] == "review":
             return self.reviewed(task, reply)
@@ -487,7 +547,7 @@ class Driver:
         if state == "failed":
             self.queue["consecutive_failed"] = self.queue.get("consecutive_failed", 0) + 1
             if self.queue["consecutive_failed"] >= FAILED_IN_A_ROW and not self.queue.get("halted"):
-                self.queue["halted"] = f"{FAILED_IN_A_ROW} tasks failed in a row; remove this key to resume"
+                self.queue["halted"] = f"{FAILED_IN_A_ROW} tasks failed in a row; remove this key from .loop/state.json to resume"
                 self.notify(f"herdr-cocla loop halted in {self.repo}: {self.queue['halted']}")
         if state in {"failed", "blocked_owner"}:
             with (self.repo / ".loop" / "owner-inbox.md").open("a", encoding="utf-8") as inbox:

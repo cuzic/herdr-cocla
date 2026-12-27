@@ -75,7 +75,8 @@ class EndToEndTests(unittest.TestCase):
                               env=self.env, timeout=120)
 
     def task(self):
-        return json.loads((self.repo / ".loop" / "queue.json").read_text())["tasks"][0]
+        state = json.loads((self.repo / ".loop" / "state.json").read_text())["tasks"]["w1"]
+        return {**json.loads((self.repo / ".loop" / "queue.json").read_text())["tasks"][0], **state}
 
     def test_the_loop_takes_a_task_to_an_open_pr(self):
         deadline = time.monotonic() + 90
