@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -320,12 +321,14 @@ class ReviewBroker:
         """Claude Code's StopFailure reason (rate_limit, ...) recorded during this job, if any."""
         if not job_id:
             return None
-        instance = self._job_request(job_id).get("claude_instance")
+        request = self._job_request(job_id)
+        instance = request.get("claude_instance")
         if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
             return None
         path = state_dir() / "claude-observations" / instance / "StopFailure.json"
         try:
-            if path.stat().st_mtime < (state_dir() / "jobs" / job_id).stat().st_mtime:
+            created = datetime.fromisoformat(str(request.get("created_at")).replace("Z", "+00:00")).timestamp()
+            if path.stat().st_mtime < created:
                 return None
             reason = read_json(path, max_bytes=4096, restrict_permissions=False).get("reason")
         except (CoclaError, OSError, ValueError, RecursionError):
@@ -471,6 +474,13 @@ class ReviewBroker:
         if identity is None:
             return False
         atomic_json(claim, {"job_id": job_id, "request_identity": identity})
+        if not request.exists():  # withdrawn by cancel while it was being claimed
+            self._publish(result, request_id, {
+                "id": request_id, **CoclaError("cancelled", "cancelled before it was sent").envelope(),
+                "failure": classify(result={"status": "cancelled"}),
+            }, "cancelled")
+            claim.unlink()
+            return
         try:
             reply = self._cli(
                 "delegate", "--session", self.session, "--mode", mode,
@@ -478,6 +488,8 @@ class ReviewBroker:
                 *(["--continue-from", continue_from] if continue_from else []),
             )
             review = reply.get("result")
+            if reply.get("cancelled") is True and reply.get("job_id") == job_id:
+                review = {"status": "cancelled", "summary": "cancelled", "error": None}
             if reply.get("job_id") != job_id or not isinstance(review, dict):
                 raise CoclaError("no_review_result", "delegate did not return a validated review result")
         except CoclaError as exc:

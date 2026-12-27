@@ -522,7 +522,16 @@ class ReviewWorkflow:
                         "failure": classify(result={"status": "cancelled"}),
                     })
                     return {"ok": True, "id": request_id, "withdrawn": True}
-        return {"id": request_id, **service.cancel_job(job_id)}
+        deadline = time.monotonic() + 5
+        while True:  # the broker may have claimed it but not yet created the job
+            try:
+                return {"id": request_id, **service.cancel_job(job_id)}
+            except CoclaError:
+                if (self.broker.results / name).exists():
+                    return {"ok": True, "id": request_id, "already_completed": True}
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
 
     def _auto_start(self, service: CoclaService) -> None:
         self._check_capacity(service)

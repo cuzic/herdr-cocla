@@ -274,3 +274,57 @@ class LeftoverProcessTests(unittest.TestCase):
         finally:
             other.kill()
             other.wait()
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_trailing_slash_and_dot_slash_patterns(self):
+        self.assertTrue(pattern_regex("ci/").fullmatch("ci/a.sh"))
+        self.assertTrue(pattern_regex("./ci").fullmatch("ci/a.sh"))
+
+    def test_a_request_withdrawn_while_claimed_is_not_run(self):
+        with TemporaryDirectory() as temp:
+            broker = ReviewBroker(Path(temp) / "q", Path(temp), "x-codex")
+            for path in (broker.inbox, broker.results, broker.inflight, broker.attempts):
+                path.mkdir(parents=True, exist_ok=True)
+            request = broker.inbox / "review-0.json"
+            atomic_json(request, {"id": "review-0", "task": "t"})
+
+            def withdrawn(name):
+                request.unlink()  # cancel removes it just as the broker claims it
+                return "identity"
+            with patch.object(broker, "_request_identity", withdrawn), patch.object(broker, "_cli") as cli:
+                broker._review(request, broker.results / "review-0.json")
+            cli.assert_not_called()
+            reply = json.loads((broker.results / "review-0.json").read_text())
+            self.assertEqual(reply["failure"]["cause"], "cancelled")
+
+    def test_a_cancelled_job_is_reported_as_cancelled(self):
+        with TemporaryDirectory() as temp:
+            broker = ReviewBroker(Path(temp) / "q", Path(temp), "x-codex")
+            for path in (broker.inbox, broker.results, broker.inflight, broker.attempts):
+                path.mkdir(parents=True, exist_ok=True)
+            request = broker.inbox / "review-0.json"
+            atomic_json(request, {"id": "review-0", "task": "t"})
+
+            def delegate(*args):
+                job = args[args.index("--job-id") + 1]
+                return {"ok": True, "job_id": job, "cancelled": True}
+            with patch.object(broker, "_cli", delegate), patch.object(broker, "_stop_failure", return_value=None):
+                broker._review(request, broker.results / "review-0.json")
+            reply = json.loads((broker.results / "review-0.json").read_text())
+            self.assertEqual(reply["failure"], {"cause": "cancelled", "retryable": False})
+
+    def test_a_stop_failure_during_the_job_is_found(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            broker = ReviewBroker(root / "q", root, "x-claude")
+            job = "0193f3f0-0000-7000-8000-000000000000"
+            instance = "a" * 32
+            (root / "jobs" / job).mkdir(parents=True)
+            atomic_json(root / "jobs" / job / "request.json",
+                        {"job_id": job, "claude_instance": instance, "created_at": "2026-01-01T00:00:00Z"})
+            atomic_json(root / "claude-observations" / instance / "StopFailure.json", {"reason": "rate_limit"})
+            atomic_json(root / "jobs" / job / "request.json",  # a later state write touches the directory
+                        {"job_id": job, "claude_instance": instance, "created_at": "2026-01-01T00:00:00Z", "state": "finished"})
+            with patch("herdr_cocla.broker.state_dir", return_value=root):
+                self.assertEqual(broker._stop_failure(job), "rate_limit")

@@ -26,6 +26,7 @@ RUST_TEST = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b", re.M)
 
 def pattern_regex(pattern: str) -> re.Pattern:
     """A path glob: * and ? stay within one directory, ** spans directories."""
+    pattern = pattern.removeprefix("./").rstrip("/") if pattern not in {"./", "/"} else pattern
     if not pattern or any(char.isspace() for char in pattern) or pattern.startswith(("/", "!")):
         raise CoclaError("invalid_pattern", f"not a path pattern: {pattern!r}")
     out, i = "", 0
