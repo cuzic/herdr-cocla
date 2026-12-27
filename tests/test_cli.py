@@ -46,6 +46,7 @@ class CliTests(unittest.TestCase):
             after({"ok": True})
         applied.assert_called_once_with(
             {"ok": True}, workflow.return_value.broker.repo, verify=["cargo test"], message="msg", push=True, timeout=7,
+            protect=[], allowed=[], keep_tests=False,
         )
 
     def test_json_token_is_not_blindly_removed_from_an_option_value(self):

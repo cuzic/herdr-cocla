@@ -96,7 +96,8 @@ class DeadBrokerTests(unittest.TestCase):
 
     def test_inflight_request_without_a_broker_is_broker_dead(self):
         atomic_json(self.workflow.broker.inflight / "review-0.json", {"job_id": "j1"})
-        self.assertEqual(self.wait(60), (4, {"ok": False, "id": "review-0", "state": "broker_dead", "job_id": "j1", "queued": False}))
+        self.assertEqual(self.wait(60), (4, {"ok": False, "id": "review-0", "state": "broker_dead", "job_id": "j1", "queued": False,
+                                         "failure": {"cause": "broker_dead", "retryable": True}}))
 
     def test_queued_request_without_a_broker_is_broker_dead(self):
         atomic_json(self.workflow.broker.inbox / "review-0.json", {"id": "review-0", "task": "x"})

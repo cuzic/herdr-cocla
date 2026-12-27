@@ -62,6 +62,7 @@ def _parser() -> argparse.ArgumentParser:
     delegate.add_argument("--callback-terminal")
     delegate.add_argument("--job-id", help="reserve this UUID for job recovery")
     delegate.add_argument("--expect-cwd", type=Path, help="require this registered session directory")
+    delegate.add_argument("--continue-from", metavar="JOB_ID", help="implement: build on that job's uncommitted changes")
 
     broker = sub.add_parser("broker", help="serve review requests from a shared directory")
     broker.add_argument("--directory", required=True, type=Path)
@@ -117,6 +118,8 @@ def _parser() -> argparse.ArgumentParser:
     submit.add_argument("--worktree", metavar="NAME",
                         help="implement in REPO/.worktrees/<repo>-NAME on branch NAME, created if missing")
     submit.add_argument("--base", metavar="REF", help="start a new --worktree branch at REF (default: REPO's HEAD)")
+    submit.add_argument("--continue-from", metavar="JOB_ID",
+                        help="implement: continue that job in its worktree, keeping its uncommitted changes")
     submit.add_argument("repo")
     submit.add_argument("model", choices=TARGETS, metavar="TARGET")
     submit.add_argument("task")
@@ -125,6 +128,13 @@ def _parser() -> argparse.ArgumentParser:
     review_wait.add_argument("model", choices=TARGETS, metavar="TARGET")
     review_wait.add_argument("request_id")
     review_wait.add_argument("--timeout", type=int, help="seconds to wait (default: HERDR_REVIEW_WAIT_SECONDS)")
+    cancel = sub.add_parser("cancel", help="withdraw a queued request, or cancel the job it became")
+    cancel.add_argument("repo")
+    cancel.add_argument("model", choices=TARGETS, metavar="TARGET")
+    cancel.add_argument("request_id")
+    jobs = json_option(sub.add_parser("jobs", help="list jobs, newest first"))
+    jobs.add_argument("--state", help="only jobs in this state (running, finished, not_sent, ...)")
+    jobs.add_argument("--limit", type=int, default=100)
     stop = sub.add_parser("stop", help="stop a queue's broker and worker, and forget its session")
     stop.add_argument("repo")
     stop.add_argument("model", choices=TARGETS, metavar="TARGET")
@@ -140,6 +150,13 @@ def _parser() -> argparse.ArgumentParser:
         message.add_argument("--commit-message", metavar="MSG", help="then git add -A and commit with MSG")
         message.add_argument("--commit-message-file", type=Path, metavar="PATH", help="commit message from PATH")
         steps.add_argument("--push", action="store_true", help="then push the branch to its upstream (no force)")
+        steps.add_argument("--protect", action="append", default=[], metavar="PATTERN",
+                           help="fail if the worker changed or deleted an existing file matching PATTERN (new files"
+                           " are fine); ** spans directories; repeatable")
+        steps.add_argument("--allowed-paths", action="append", default=[], metavar="PATTERN",
+                           help="fail if the worker changed anything outside these patterns; repeatable")
+        steps.add_argument("--keep-tests", action="store_true",
+                           help="fail if a changed Rust file has fewer #[test] functions than before")
 
     job = json_option(sub.add_parser("job"))
     job_sub = job.add_subparsers(dest="job_command", required=True)
@@ -182,7 +199,12 @@ def _post_steps(args):
         raise CoclaError("invalid_commit_message", "commit message is empty")
     if args.push and message is None:
         raise CoclaError("invalid_post_steps", "--push needs --commit-message or --commit-message-file")
-    if not args.verify and message is None:
+    if args.protect or args.allowed_paths:
+        from .poststeps import pattern_regex
+
+        for item in [*args.protect, *args.allowed_paths]:
+            pattern_regex(item)  # reject a bad pattern before anything is queued
+    if not args.verify and message is None and not (args.protect or args.allowed_paths or args.keep_tests):
         return None
     if getattr(args, "mode", "implement") != "implement":
         raise CoclaError("invalid_post_steps", "--verify, --commit-message and --push need --mode implement")
@@ -192,7 +214,10 @@ def _post_steps(args):
         raise CoclaError("invalid_config", str(exc)) from exc
     from .poststeps import apply
 
-    return lambda reply, repo: apply(reply, repo, verify=args.verify, message=message, push=args.push, timeout=timeout)
+    return lambda reply, repo: apply(
+        reply, repo, verify=args.verify, message=message, push=args.push, timeout=timeout,
+        protect=args.protect, allowed=args.allowed_paths, keep_tests=args.keep_tests,
+    )
 
 
 def _set_config(config: Config, key: str, raw: str) -> dict:
@@ -313,7 +338,10 @@ def main(argv: list[str] | None = None) -> int:
                         "implement_disabled",
                         "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
                     )
-                return workflow.submit(args.task, service_factory, mode=args.mode, after=after, wait=not args.no_wait)
+                if args.continue_from and args.mode != "implement":
+                    raise CoclaError("invalid_post_steps", "--continue-from needs --mode implement")
+                return workflow.submit(args.task, service_factory, mode=args.mode, after=after, wait=not args.no_wait,
+                                       continue_from=args.continue_from)
             if args.timeout is not None and args.timeout < 0:
                 raise CoclaError("invalid_timeout", "--timeout must be nonnegative")
             return workflow.wait(args.request_id, after, args.timeout)
@@ -365,6 +393,15 @@ def main(argv: list[str] | None = None) -> int:
                 result = workflow.restart(service, timeout=args.timeout)
                 _print(result, args.json)
                 return 3 if result.get("timed_out") else 0
+            if args.command == "cancel":
+                from .review import ReviewWorkflow
+
+                result = ReviewWorkflow(Path(args.repo), args.model, require_repo=False).cancel(service, args.request_id)
+                _print(result, True)
+                return 0 if result.get("ok", True) else 1
+            if args.command == "jobs":
+                _print({"ok": True, "jobs": service.list_jobs(state=args.state, limit=args.limit)}, True)
+                return 0
             if args.command == "stop":
                 from .review import ReviewWorkflow
 
@@ -412,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                     callback_terminal=args.callback_terminal,
                     job_id=args.job_id,
                     expected_cwd=args.expect_cwd,
+                    continue_from=args.continue_from,
                 )
             elif args.command == "job":
                 if args.job_command == "get":

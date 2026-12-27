@@ -10,6 +10,7 @@ to make the host run commands.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import time
@@ -17,8 +18,56 @@ from pathlib import Path
 
 from . import gitguard
 from .errors import CoclaError
+from .failures import classify
 
 OUTPUT_TAIL_LINES = 40
+RUST_TEST = re.compile(r"^\s*#\[(?:[\w:]+::)?test\b", re.M)
+
+
+def pattern_regex(pattern: str) -> re.Pattern:
+    """A path glob: * and ? stay within one directory, ** spans directories."""
+    if not pattern or any(char.isspace() for char in pattern) or pattern.startswith(("/", "!")):
+        raise CoclaError("invalid_pattern", f"not a path pattern: {pattern!r}")
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + "(?:/.*)?")  # a directory pattern covers what is under it
+
+
+def _matches(path: str, patterns: list[re.Pattern]) -> bool:
+    return any(pattern.fullmatch(path) for pattern in patterns)
+
+
+def policy_violations(cwd: Path, check: dict, protect: list[str], allowed: list[str], keep_tests: bool) -> list[str]:
+    """Changes the client did not allow: to existing protected files, outside allowed paths, or removed Rust tests."""
+    protected = [pattern_regex(item) for item in protect]
+    permitted = [pattern_regex(item) for item in allowed]
+    violations = []
+    for item in check.get("changes", []):
+        paths = [item["path"], *([item["from"]] if item.get("from") else [])]
+        existing = item["worktree"] != "?" and item["index"] != "?"  # tracked: modified, deleted, renamed
+        if existing and any(_matches(path, protected) for path in paths):
+            violations.append(f"protected file changed: {item['path']}")
+        if permitted and not all(_matches(path, permitted) for path in paths):
+            violations.append(f"outside the allowed paths: {item['path']}")
+        if keep_tests and existing and item["path"].endswith(".rs"):
+            before = gitguard._git(cwd, "show", f"HEAD:{item.get('from') or item['path']}", check=False).stdout
+            try:
+                after = (cwd / item["path"]).read_text(encoding="utf-8", errors="replace")
+            except FileNotFoundError:
+                after = ""
+            if len(RUST_TEST.findall(after)) < len(RUST_TEST.findall(before)):
+                violations.append(f"Rust tests removed from {item['path']}")
+    return violations
 
 
 def _kill_tree(process: subprocess.Popen) -> None:
@@ -88,10 +137,12 @@ def _push(cwd: Path, branch: str) -> dict:
 
 def apply(
     reply: dict, cwd: Path, *, verify: list[str], message: str | None, push: bool, timeout: int,
+    protect: list[str] = (), allowed: list[str] = (), keep_tests: bool = False,
 ) -> dict:
     """Add verify, commit and push outcomes to a queue reply; fail closed at every step."""
     try:
-        return _apply(reply, cwd, verify=verify, message=message, push=push, timeout=timeout)
+        return _apply(reply, cwd, verify=verify, message=message, push=push, timeout=timeout,
+                      protect=list(protect), allowed=list(allowed), keep_tests=keep_tests)
     except (CoclaError, OSError) as exc:
         # Still print the job's reply: the worker's changes stay in the worktree, uncommitted.
         detail = exc.message if isinstance(exc, CoclaError) else str(exc)
@@ -100,6 +151,7 @@ def apply(
 
 def _apply(
     reply: dict, cwd: Path, *, verify: list[str], message: str | None, push: bool, timeout: int,
+    protect: list[str], allowed: list[str], keep_tests: bool,
 ) -> dict:
     result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
     check = result.get("git_check")
@@ -107,12 +159,20 @@ def _apply(
         return {**reply, "ok": False, "post_steps_error": "post-job steps need an implement job result"}
     if not (reply.get("ok") is True and check.get("ok") is True):
         return {**reply, "post_steps_skipped": "job_failed"}
+    violations = policy_violations(cwd, check, protect, allowed, keep_tests)
+    if violations:
+        return {**reply, "ok": False, "policy_violations": violations,
+                "post_steps_error": "the worker changed what the client did not allow; not committed",
+                "failure": classify("policy_violation")}
     reply = {**reply, "verify": []}
+    if message is not None and not verify:
+        reply["warnings"] = ["committing without --verify: nothing checked the change"]
     for command in verify:
         entry = run_verify(cwd, command, timeout)
         reply["verify"].append(entry)
         if entry["exit_code"] != 0:
-            return {**reply, "ok": False, "post_steps_error": f"verify failed: {command}"}
+            return {**reply, "ok": False, "post_steps_error": f"verify failed: {command}",
+                    "failure": classify("verify_failed")}
     if message is None:
         return reply
     # Commit only what the Git check saw: same HEAD, same content. Otherwise a verify command
