@@ -1,0 +1,11 @@
+# One pass of herdr-cocla loop over ~/src/<instance>. Install both files in ~/.config/systemd/user/ and:
+#   systemctl --user daemon-reload && systemctl --user enable --now herdr-cocla-loop@ooxml-rs.timer
+# A login shell gives verify the PATH of an interactive shell (cargo, mise); a timer's own PATH is thin.
+# Or keep ExecStart without the shell and set "env" in .loop/queue.json.
+[Unit]
+Description=herdr-cocla loop pass for %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -lc 'exec herdr-cocla loop "$HOME/src/%i" --once'
+# Environment=HERDR_LOOP_NOTIFY=notify-send

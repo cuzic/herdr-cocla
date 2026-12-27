@@ -1,0 +1,9 @@
+[Unit]
+Description=herdr-cocla loop pass for %i every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
