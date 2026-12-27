@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable, Sequence
 
-from .agents import AGENTS, parse_target, validate_model
+from .agents import AGENTS, TARGETS, parse_target, validate_model
 from .broker import QUEUE_MODES, REQUEST_ID, ReviewBroker
 from .config import config_path, state_dir
 from .errors import CoclaError
@@ -84,6 +84,14 @@ class ReviewWorkflow:
                                  details={"queue": str(self.broker.directory), "state": "stopped"}) from exc
             terminal = self._start_broker(service.hc, self._system_env())
             return {"ok": True, "queue": str(self.broker.directory), "queue_source": self.queue_source, "broker_terminal": terminal}
+
+    def _restarting(self) -> bool:
+        try:
+            binding = read_json(self.broker.binding_file, max_bytes=4096, restrict_permissions=False)
+            age = time.time() - self.broker.binding_file.stat().st_mtime
+        except (CoclaError, OSError):
+            return False
+        return binding.get("state") == "restarting" and age < 60
 
     def _control_busy(self) -> bool:
         import fcntl
@@ -365,6 +373,9 @@ class ReviewWorkflow:
     def _existing_broker(self, *, allow_stopping: bool = False) -> bool:
         started = time.monotonic()
         deadline = started + 2
+        # A broker re-executing itself after an upgrade is back within a moment: do not start another.
+        while not self.broker.is_running() and self._restarting() and time.monotonic() < started + 15:
+            time.sleep(0.1)
         while self.broker.is_running():
             binding = self._read_binding()
             if binding is not None:
@@ -497,8 +508,9 @@ class ReviewWorkflow:
             pass
         if not queued and job_id is None:
             return {"state": "unknown"}
-        # A restart or auto-start holds the control lock while no broker runs yet.
-        if not self.broker.is_running() and not self._control_busy():
+        # A restart or auto-start holds the control lock while no broker runs yet; a broker
+        # re-executing itself after an upgrade says "restarting" for that moment.
+        if not self.broker.is_running() and not self._control_busy() and not self._restarting():
             return {"state": "broker_dead", "job_id": job_id, "queued": queued}
         return {"state": "running" if job_id else "queued", "job_id": job_id}
 
@@ -549,3 +561,29 @@ class ReviewWorkflow:
         except KeyboardInterrupt:
             print(f"Stopped waiting. Use wait with ID {request_id}.", file=sys.stderr)
             return 130
+
+
+def restart_all(service: CoclaService, *, timeout: float) -> dict:
+    """broker-restart every running broker in the default queue root, so all run the installed code."""
+    restarted = []
+    root = Path.home() / "herdr-cocla-reviews"
+    for queue in sorted(root.iterdir()) if root.is_dir() else []:
+        entry = {"queue": str(queue)}
+        restarted.append(entry)
+        try:
+            binding = read_json(queue / ".broker-binding.json", max_bytes=4096, restrict_permissions=False)
+            repo, session = Path(binding["repo"]), binding["session"]
+            target = next((t for t in TARGETS if session.endswith(f"-{t}")), None)
+            if target is None:
+                raise CoclaError("unknown_target", f"cannot tell the target of session {session}")
+            workflow = ReviewWorkflow(repo, target, directory=queue, session=session, require_repo=False)
+            if not workflow.broker.is_running():
+                entry["result"] = "not_running"
+                continue
+            if not repo.is_dir():
+                entry["result"] = "repo_missing: use herdr-cocla stop"
+                continue
+            entry.update(workflow.restart(service, timeout=timeout))
+        except (CoclaError, OSError, KeyError, TypeError) as exc:
+            entry.update({"ok": False, "error": exc.message if isinstance(exc, CoclaError) else repr(exc)})
+    return {"ok": all(entry.get("ok", True) for entry in restarted), "queues": restarted}
