@@ -98,8 +98,10 @@ Notes:
 - As a client, Muse Code runs `herdr-cocla submit` in its sandbox, which cannot write
   the review queue under `~/herdr-cocla-reviews`. Muse asks for approval to retry
   outside the sandbox. Choose **Always allow outside the sandbox in this workspace (p)**
-  once per repository. Muse stores the choice in `~/.config/muse/approval-policy.json`.
-  herdr-cocla never writes this approval itself.
+  once per repository. Muse stores the choice in `~/.config/muse/approval-policy.json`
+  (saved command-prefix rules go in its `sandbox_escalation_prefixes`). herdr-cocla never
+  writes this approval itself. Workers in `--worktree` worktrees do not add approvals:
+  the client keeps running in its own workspace.
 - First start of a worker in a repository may show an update or workspace trust
   dialog (Muse Code workers skip the trust dialog: they start with
   `--trust-workspace`, which trusts the directory for that run without saving it).
@@ -141,7 +143,8 @@ herdr-cocla submit --mode implement /path/to/pr-worktree muse 'Implement ... Run
 - The result carries `git_check` (`head_before`, `head_after`, `violations`, and
   `files_changed` from `git status`), `files_changed_observed` on success, and the
   worker's own `verification` list of the commands it ran with their exit codes.
-- The client then reviews the diff, commits and pushes.
+- The client then reviews the diff, commits and pushes, or lets herdr-cocla do it with
+  fixed steps (below).
 - A Muse Code worker writes the implement result inside the worktree
   (`.herdr-cocla-<job_id>/result.json`), because its sandbox cannot write the jobs
   directory. herdr-cocla moves the file out and removes the directory before the Git check.
@@ -158,7 +161,74 @@ herdr-cocla submit --mode implement /path/to/pr-worktree muse 'Implement ... Run
 - Jobs may take up to `implement_timeout_seconds` (default 3600). Raise
   `HERDR_REVIEW_WAIT_SECONDS` for `submit` to wait that long, or use `wait`.
 
-See [ADR-0007](docs/adr/0007-implement-mode.md).
+### Verify, commit and push after the job
+
+```sh
+herdr-cocla submit --mode implement /path/to/pr-worktree codex 'Implement ...' \
+  --verify 'cargo fmt --check' --verify 'tools/heavy.sh cargo test -p ooxml-pptx' \
+  --commit-message-file msg.txt --push
+```
+
+These steps run in the `submit` (or `wait`) process itself, with your environment, and only
+after the job succeeded and passed the Git check:
+
+- `--verify CMD` (repeatable) runs each command with `sh -c` (`cmd` on Windows) in the worktree root and stops
+  at the first failure. The reply gets `verify: [{cmd, exit_code, duration_s, output_tail}]`
+  (last 40 lines). Each command may take `verify_timeout_seconds` (default 3600). The
+  worker's own `result.verification` is kept apart.
+- `--commit-message MSG` or `--commit-message-file PATH` then runs `git add -A` and commits
+  with the message as given, trailers included, and adds `commit: {sha, files}`. With no
+  changes it adds `commit: {no_changes: true, ...}`. It refuses to commit if HEAD or the
+  content differs from what the Git check saw, so pass formatters with `--check`.
+- `--push` (needs a commit message) pushes to the branch's upstream, or `push -u origin
+  BRANCH` without one, never forced. A rejected push is reported in `push: {ok, remote_ref,
+  error}`; nothing is pulled or merged.
+- Any failure sets `ok: false` and `post_steps_error`, exits 1, and leaves the worker's
+  changes uncommitted (or the commit local, if only the push failed).
+- If `submit` stops waiting (exit 3), pass the same options to `wait`.
+- Send one job at a time per worktree when using these steps.
+
+### Several workers at once
+
+A client such as Muse Code can lead: send independent parts to several workers without
+waiting, then collect each result.
+
+```sh
+herdr-cocla submit --no-wait --mode implement --worktree part-a "$PWD" codex 'Implement A ...'
+herdr-cocla submit --no-wait --mode implement --worktree part-b "$PWD" opus  'Implement B ...'
+herdr-cocla submit --no-wait "$PWD" claude 'Review the design in docs/x.md. Do not edit files.'
+# each prints {id, repo, target, wait}; run the wait argv to collect (exit 3: still pending)
+herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo test' \
+  --commit-message-file a.txt
+```
+
+- `--no-wait` publishes the request (starting the worker and broker if needed), prints
+  `{id, repo, target, wait}` and exits. Post-job steps go on `wait`, not on
+  `submit --no-wait`.
+- `--worktree NAME` (implement only) creates or reuses `REPO/.worktrees/<repo>-NAME` on
+  branch NAME, from REPO's HEAD or `--base REF`. NAME takes lowercase letters, digits, `_`
+  and `-`, short enough that the session name `<repo>-NAME-<target>` fits 32 characters. An existing branch NAME is checked out
+  instead. `/.worktrees/` is added to the repository's `.git/info/exclude`. Each worktree
+  gets its own worker session and queue (`<repo>-NAME-<target>`), so the parts run in
+  parallel. One worktree takes one job at a time.
+- The worktrees are nested in the checkout on purpose: Claude Code trusts the children of
+  a trusted folder, and Codex resolves a worktree's trust to the repository root, so a
+  trusted checkout needs no new trust prompt (Muse workers start with `--trust-workspace`).
+  Tools that search parent directories (a Cargo workspace member without its own
+  `[workspace]`, for example) may see the outer checkout.
+- When a part is done, `herdr-cocla stop WORKTREE TARGET --remove-worktree` stops the
+  broker (after its current job), kills the worker, forgets the session and removes the
+  worktree (never forced; the branch stays). It also works after the worktree is gone. A
+  broker also stops by itself within 30 s once its repository or worker is gone.
+- `wait --timeout N` waits N seconds. On exit 3 (still pending) or 4 (`broker_dead`: no
+  broker serves the queue, so nobody will answer) it prints `{ok: false, id, state,
+  job_id}`, with `state` one of `queued`, `running`, `broker_dead`.
+- Only one implement job may run in a worktree at a time, whichever the worker; another
+  fails with `worktree_busy`.
+
+See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-job-verify-commit-push.md)
+[ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md) and
+[ADR-0010](docs/adr/0010-stopping-and-dead-brokers.md).
 
 ## Quick start
 

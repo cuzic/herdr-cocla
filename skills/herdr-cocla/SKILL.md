@@ -62,6 +62,36 @@ Implement jobs (only when the user asks for implementation and the setting
 The worker may edit files in that clean, dedicated worktree and run builds and tests,
 never Git. Check `result.git_check.ok`, review the diff yourself, then commit and push.
 A `git_state_changed` error means the worker touched Git: inspect before doing anything.
+With `--worktree NAME`, herdr-cocla creates (or reuses) `REPO/.worktrees/<repo>-NAME` on
+branch NAME and its own worker, so pass the checkout as REPO.
+To let herdr-cocla run the checks and commit, add `--verify 'CMD'` (repeatable; pass
+formatters with `--check`), `--commit-message-file FILE` and, if the user allowed pushing,
+`--push`. Read `verify`, `commit` and `push` in the reply.
+
+Running several workers at once (when you lead a larger task):
+
+1. Split the work into independent parts with disjoint files. Give each implement part
+   its own `--worktree NAME`; one worktree takes one job at a time. Reviews and
+   investigations can share the checkout, one queue per target.
+2. Send each part without waiting, to different targets or worktrees:
+   `herdr-cocla submit --no-wait --mode implement --worktree part-a REPO codex 'TASK'`
+   `herdr-cocla submit --no-wait --mode implement --worktree part-b REPO opus 'TASK'`
+   Each prints `{id, repo, target, wait}`. Keep them.
+3. Collect each result by running its `wait` argv (add `--verify`, `--commit-message-file`
+   and `--push` there; they cannot be given to `submit --no-wait`). Exit 3 means still
+   pending (`state`: queued or running): run the same `wait` again later. Exit 4
+   (`broker_dead`) means nobody will answer: run `herdr-cocla job recover JOB_ID` when a
+   `job_id` is given, then decide whether to submit again.
+4. Check every reply yourself (`ok`, `result.status`, `git_check`, `verify`), then merge
+   or cherry-pick the branches into the user's branch only as the user allows. Ask
+   another worker to review a part before you integrate it when the change is risky.
+5. When a part is done, stop its worker: `herdr-cocla stop WORKTREE TARGET
+   --remove-worktree` (keeps the branch; refuses a worktree with changes). Workers and
+   brokers otherwise keep running, and `git worktree remove` alone does not stop them.
+
+Use `--worktree` for every implement part rather than worktrees made elsewhere: those
+stop at Codex's trust prompt (`not_sent` / `agent_status_unavailable`). Never send two
+implement jobs to one worktree; the second fails with `worktree_busy`.
 
 Example:
 

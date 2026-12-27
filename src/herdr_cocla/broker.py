@@ -32,11 +32,11 @@ REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 class ReviewBroker:
     def __init__(
         self, directory: Path, repo: Path, session: str, *,
-        notify_terminal: str | None = None, hc: HcClient | None = None,
+        notify_terminal: str | None = None, hc: HcClient | None = None, require_repo: bool = True,
     ):
         self.directory = directory.expanduser()
         self.repo = repo.expanduser().resolve()
-        if not self.repo.is_dir():
+        if require_repo and not self.repo.is_dir():
             raise CoclaError("invalid_repo", "review repository must be an existing directory")
         if not NAME_RE.fullmatch(session):
             raise CoclaError("invalid_name", "invalid registered session name")
@@ -119,6 +119,21 @@ class ReviewBroker:
             raise CoclaError(error["code"], error["message"], details=details if isinstance(details, dict) else None)
         raise CoclaError("cli_result_unknown", f"herdr-cocla returned no valid response (exit {child.returncode})")
 
+    GONE_CHECK_SECONDS = 30
+
+    def _gone(self) -> str | None:
+        """Why this broker has nothing left to serve: its repository or worker is gone."""
+        if not self.repo.is_dir():
+            return "repo_missing"
+        try:
+            self._verify_session()
+        except CoclaError as exc:
+            if exc.code in {"session_unavailable", "session_not_found", "session_cwd_mismatch"} or (
+                exc.details.get("hc_kind") in {"not_found", "finished"}
+            ):
+                return exc.code
+        return None
+
     def _verify_session(self) -> None:
         session = self._cli("session", "show", self.session)["session"]
         if Path(session["cwd"]).resolve() != self.repo:
@@ -190,8 +205,11 @@ class ReviewBroker:
                 runtime = self.runtime(instance)
                 stop = self.stop_file(instance)
 
+                stop_reason = None
+
                 def publish_state(state: str) -> None:
-                    atomic_json(self.binding_file, {**runtime, "state": state})
+                    extra = {"stop_reason": stop_reason} if stop_reason else {}
+                    atomic_json(self.binding_file, {**runtime, "state": state, **extra})
 
                 publish_state("starting")
                 clean_stop = False
@@ -208,7 +226,15 @@ class ReviewBroker:
                                 if ready_file.parent.is_dir():
                                     raise
                         print(f"Review broker listening in {self.inbox}", file=sys.stderr, flush=True)
+                        next_check = time.monotonic() + self.GONE_CHECK_SECONDS
                         while not stop.is_file():
+                            if time.monotonic() >= next_check:
+                                next_check = time.monotonic() + self.GONE_CHECK_SECONDS
+                                stop_reason = self._gone()
+                                if stop_reason:
+                                    # Waiters see the stopped broker and report broker_dead.
+                                    print(f"Review broker stopping: {stop_reason}", file=sys.stderr, flush=True)
+                                    break
                             changed.clear()
                             if not os.path.samestat(inbox_stat, self.inbox.stat()):
                                 raise CoclaError("inbox_replaced", f"request directory changed; restart the broker: {self.inbox}")

@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -184,6 +185,14 @@ class CoclaService:
         if not record:
             raise CoclaError("session_not_found", f"unknown session: {name}")
         return record
+
+    def forget_session(self, name: str) -> bool:
+        with terminal_lock(self.root, "session_registry", wait_seconds=60):
+            sessions = self._sessions()
+            found = sessions.pop(name, None) is not None
+            if found:
+                self._save_sessions(sessions)
+            return found
 
     def session_status(self, name: str) -> dict:
         record = self.session(name)
@@ -396,7 +405,21 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
     @contextmanager
     def _lock_for_submission(self, directory: Path, request: dict, wait_seconds: float):
         try:
-            with terminal_lock(self.root, request["terminal"], wait_seconds=wait_seconds):
+            with ExitStack() as locks:
+                locks.enter_context(terminal_lock(self.root, request["terminal"], wait_seconds=wait_seconds))
+                if request["mode"] == "implement":
+                    # One writer per worktree, whichever worker: the clean check runs only at the start.
+                    path = os.fsencode(str(Path(request["working_directory"]).resolve()))
+                    try:
+                        locks.enter_context(
+                            terminal_lock(self.root, f"worktree-{hashlib.sha256(path).hexdigest()[:32]}")
+                        )
+                    except CoclaError as exc:
+                        if exc.code != "session_busy":
+                            raise
+                        raise CoclaError(
+                            "worktree_busy", f"another implement job is running in {request['working_directory']}",
+                        ) from exc
                 yield
         except CoclaError as exc:
             if request["state"] == "created":

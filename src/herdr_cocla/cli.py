@@ -108,6 +108,11 @@ def _parser() -> argparse.ArgumentParser:
         help="implement: the worker may edit files in the repo worktree and run builds and tests, never Git;"
         " needs implement_enabled = true",
     )
+    submit.add_argument("--no-wait", action="store_true",
+                        help="print the request ID and exit; collect the result later with wait")
+    submit.add_argument("--worktree", metavar="NAME",
+                        help="implement in REPO/.worktrees/<repo>-NAME on branch NAME, created if missing")
+    submit.add_argument("--base", metavar="REF", help="start a new --worktree branch at REF (default: REPO's HEAD)")
     submit.add_argument("repo")
     submit.add_argument("model", choices=TARGETS, metavar="TARGET")
     submit.add_argument("task")
@@ -115,6 +120,22 @@ def _parser() -> argparse.ArgumentParser:
     review_wait.add_argument("repo")
     review_wait.add_argument("model", choices=TARGETS, metavar="TARGET")
     review_wait.add_argument("request_id")
+    review_wait.add_argument("--timeout", type=int, help="seconds to wait (default: HERDR_REVIEW_WAIT_SECONDS)")
+    stop = sub.add_parser("stop", help="stop a queue's broker and worker, and forget its session")
+    stop.add_argument("repo")
+    stop.add_argument("model", choices=TARGETS, metavar="TARGET")
+    stop.add_argument("--remove-worktree", action="store_true", help="then git worktree remove REPO (never forced)")
+    stop.add_argument("--timeout", type=float, default=60, help="seconds to wait for the current job (default 60)")
+    for command in (submit, review_wait):
+        steps = command.add_argument_group(
+            "after an implement job", "run by this process once the job passed the Git check (ADR-0008)",
+        )
+        steps.add_argument("--verify", action="append", default=[], metavar="CMD",
+                           help="run CMD in the worktree root; repeatable, stops at the first failure")
+        message = steps.add_mutually_exclusive_group()
+        message.add_argument("--commit-message", metavar="MSG", help="then git add -A and commit with MSG")
+        message.add_argument("--commit-message-file", type=Path, metavar="PATH", help="commit message from PATH")
+        steps.add_argument("--push", action="store_true", help="then push the branch to its upstream (no force)")
 
     job = json_option(sub.add_parser("job"))
     job_sub = job.add_subparsers(dest="job_command", required=True)
@@ -143,6 +164,31 @@ def _print(value, as_json: bool) -> None:
         print(json.dumps(value, ensure_ascii=False, indent=2))
     else:
         print(value)
+
+
+def _post_steps(args):
+    """The verify, commit and push steps the command line asks for, as steps(reply, repo), or None."""
+    message = args.commit_message
+    if args.commit_message_file is not None:
+        try:
+            message = args.commit_message_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise CoclaError("invalid_commit_message", f"cannot read {args.commit_message_file}: {exc}") from exc
+    if message is not None and not message.strip():
+        raise CoclaError("invalid_commit_message", "commit message is empty")
+    if args.push and message is None:
+        raise CoclaError("invalid_post_steps", "--push needs --commit-message or --commit-message-file")
+    if not args.verify and message is None:
+        return None
+    if getattr(args, "mode", "implement") != "implement":
+        raise CoclaError("invalid_post_steps", "--verify, --commit-message and --push need --mode implement")
+    try:
+        timeout = Config.load().verify_timeout_seconds
+    except (OSError, ValueError) as exc:
+        raise CoclaError("invalid_config", str(exc)) from exc
+    from .poststeps import apply
+
+    return lambda reply, repo: apply(reply, repo, verify=args.verify, message=message, push=args.push, timeout=timeout)
 
 
 def _set_config(config: Config, key: str, raw: str) -> dict:
@@ -217,7 +263,36 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"submit", "wait"}:
             from .review import ReviewWorkflow
 
-            workflow = ReviewWorkflow(Path(args.repo), args.model)
+            steps = _post_steps(args)
+            repo = Path(args.repo)
+            if args.command == "submit":
+                if args.no_wait and steps is not None:
+                    raise CoclaError("invalid_post_steps", "with --no-wait, pass --verify, --commit-message and --push to wait")
+                if (args.worktree or args.base) and (args.mode != "implement" or not args.worktree):
+                    raise CoclaError("invalid_worktree", "--worktree needs --mode implement; --base needs --worktree")
+            ReviewWorkflow(repo, args.model)  # validates the target before a worktree is made
+            if args.command == "submit" and args.worktree:
+                try:
+                    enabled = Config.load().implement_enabled
+                except (OSError, ValueError) as exc:
+                    raise CoclaError("invalid_config", str(exc)) from exc
+                if not enabled:
+                    raise CoclaError(
+                        "implement_disabled",
+                        "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
+                    )
+                from .gitguard import ensure_worktree, worktree_path
+                from .service import NAME_RE
+
+                session = f"{worktree_path(repo, args.worktree)[1].name}-{args.model}"
+                if not NAME_RE.fullmatch(session):
+                    raise CoclaError(
+                        "invalid_worktree_name",
+                        f"the worker session would be named {session}: lowercase, at most 32 characters; use a shorter NAME",
+                    )
+                repo = ensure_worktree(repo, args.worktree, args.base)
+            workflow = ReviewWorkflow(repo, args.model)
+            after = (lambda reply: steps(reply, workflow.broker.repo)) if steps else None
             if args.command == "submit":
                 def load_config() -> Config:
                     try:
@@ -234,8 +309,10 @@ def main(argv: list[str] | None = None) -> int:
                         "implement_disabled",
                         "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
                     )
-                return workflow.submit(args.task, service_factory, mode=args.mode)
-            return workflow.wait(args.request_id)
+                return workflow.submit(args.task, service_factory, mode=args.mode, after=after, wait=not args.no_wait)
+            if args.timeout is not None and args.timeout < 0:
+                raise CoclaError("invalid_timeout", "--timeout must be nonnegative")
+            return workflow.wait(args.request_id, after, args.timeout)
         try:
             config = Config.load()
         except (OSError, ValueError) as exc:
@@ -266,6 +343,15 @@ def main(argv: list[str] | None = None) -> int:
                 workflow = ReviewWorkflow(Path(args.repo), args.model, directory=args.directory, session=args.session)
                 result = workflow.restart(service, timeout=args.timeout)
                 _print(result, args.json)
+                return 3 if result.get("timed_out") else 0
+            if args.command == "stop":
+                from .review import ReviewWorkflow
+
+                if not math.isfinite(args.timeout) or args.timeout < 0:
+                    raise CoclaError("invalid_timeout", "--timeout must be a finite nonnegative number")
+                workflow = ReviewWorkflow(Path(args.repo), args.model, require_repo=False)
+                result = workflow.stop(service, timeout=args.timeout, remove_worktree=args.remove_worktree)
+                _print(result, True)
                 return 3 if result.get("timed_out") else 0
             if args.command in {"launch", "serve"}:
                 from .review import ReviewWorkflow
@@ -321,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result.get("ok", True) else 1
     except (CoclaError, OSError) as exc:
         if isinstance(exc, OSError):
-            if args.command not in {"broker-restart", "status", "launch"}:
+            if args.command not in {"broker-restart", "status", "launch", "stop"}:
                 raise
             exc = CoclaError("operation_io_error", str(exc))
         noninteractive = args.command in {"broker-restart", "status"} or (
