@@ -700,9 +700,34 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 raise
         return {"ok": True, "job_id": job_id, "cancel_requested": True, "interrupt": outcome}
 
+    def _worker_state(self, terminal: str | None) -> str | None:
+        """working, idle or gone for a job's terminal; None when hc cannot say."""
+        if not terminal:
+            return None
+        try:
+            got = self.hc.get(terminal)
+        except CoclaError as exc:
+            return "gone" if exc.details.get("hc_kind") in {"not_found", "finished"} else None
+        if got.get("state") == "finished":
+            return "gone"
+        semantic = got.get("status")
+        state = semantic.get("state") if isinstance(semantic, dict) else semantic
+        return "working" if state in {"working", "blocked"} else "idle" if state in {"idle", "done"} else None
+
     def _recover_one(self, directory: Path, current_generation: dict) -> dict:
+        outcome = self._recover_job(directory, current_generation)
+        request = read_json(directory / "request.json")
+        if request.get("state") not in {"finished", "cancelled"}:
+            outcome["worker"] = self._worker_state(request.get("terminal"))
+        return outcome
+
+    def _recover_job(self, directory: Path, current_generation: dict) -> dict:
         request = read_json(directory / "request.json")
         state = request.get("state")
+        if state in {"interrupted_unknown", "running"} and self._result_exists(request["job_id"]) \
+                and self._worker_state(request.get("terminal")) == "working":
+            # A result written mid-turn: check the worktree only once the worker's turn has ended.
+            return {"job_id": request.get("job_id"), "state": state, "changed": False}
         if state == "interrupted_unknown" and self._result_exists(request["job_id"]):
             state = None  # delivery was unknown, but the worker had the task: take its late result
         if state in {"finished", "cancelled", "protocol_incomplete", "interrupted_unknown", "not_sent"}:

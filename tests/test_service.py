@@ -301,6 +301,10 @@ class ServiceTests(unittest.TestCase):
         atomic_json(directory / "result.json", {"protocol_version": 1, "job_id": job_id, "status": "completed",
                                                 "summary": "late", "findings": [], "questions": [],
                                                 "files_changed": [], "verification": []})
+        self.fake.terminals[self.session["terminal"]]["status"] = "working"
+        outcome = self.service.recover_jobs(job_id)["jobs"][0]  # written mid-turn: not checked yet
+        self.assertEqual((outcome["state"], outcome["changed"], outcome["worker"]), ("interrupted_unknown", False, "working"))
+        self.fake.terminals[self.session["terminal"]]["status"] = "idle"
         self.assertEqual(self.service.recover_jobs(job_id)["jobs"][0]["state"], "finished")
         self.assertEqual(self.service.get_job(job_id)["result"]["summary"], "late")
 
