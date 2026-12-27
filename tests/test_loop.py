@@ -154,6 +154,15 @@ class LoopTests(unittest.TestCase):
             loop.run_once(self.repo)
         self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "codex", "codex", "codex", "sonnet"])
 
+    def test_trust_prompt_moves_on_and_puts_the_screen_in_the_owner_inbox(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "trust_prompt", "retryable": True},
+                                       "error": {"code": "agent_status_unavailable", "message": "no status",
+                                                 "details": {"screen": "Hooks need review"}}}, None))
+        loop.run_once(self.repo)
+        self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "codex"])
+        self.assertIn("Hooks need review", (self.repo / ".loop" / "owner-inbox.md").read_text())
+
     def test_needs_input_blocks_on_the_owner(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "result": {"questions": ["Which API?"]},

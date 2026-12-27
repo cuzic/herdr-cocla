@@ -114,6 +114,10 @@ class HcClient:
     def get(self, terminal: str, *, timeout: int = 30) -> dict:
         return self._run(["get", "--json", terminal], timeout=timeout)
 
+    def read(self, terminal: str) -> dict:
+        """The terminal's screen: {"text": ...}."""
+        return self._run(["read", "--json", terminal])
+
     @staticmethod
     def observe_terminals(*, timeout: float = 2) -> list[dict]:
         """Query the existing local core without invoking hc's startup path."""

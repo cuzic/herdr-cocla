@@ -444,6 +444,11 @@ class Driver:
         if not failure.get("retryable"):
             return self.stop_task(task, "failed", f"{cause}: {self.error_text(reply)}")
         self.note(task, f"{cause} on {task['history'][-1]['target']}")
+        if cause == "trust_prompt":  # the loop never answers it: the owner decides (trust, update, sign-in)
+            details = (reply.get("error") or {}).get("details") or {}
+            screen = str(details.get("screen") or "").strip() or "(screen not captured)"
+            self.inbox(task, f"trust_prompt on {task['history'][-1]['target']}",
+                       f"{self.error_text(reply)}\n\n```\n{screen}\n```\nMoved on to the next target.")
         self.retry(task, same_target=cause not in FALLBACK_CAUSES)
 
     def retry(self, task: dict, same_target: bool = True) -> None:
@@ -550,10 +555,13 @@ class Driver:
                 self.queue["halted"] = f"{FAILED_IN_A_ROW} tasks failed in a row; remove this key from .loop/state.json to resume"
                 self.notify(f"herdr-cocla loop halted in {self.repo}: {self.queue['halted']}")
         if state in {"failed", "blocked_owner"}:
-            with (self.repo / ".loop" / "owner-inbox.md").open("a", encoding="utf-8") as inbox:
-                inbox.write(f"\n## {_now()} {task.get('id', '?')}: {state}\n\n{reason}\n")
+            self.inbox(task, state, reason)
         if state in {"failed", "blocked_owner", "pr_open"}:
             self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {state}: {reason.splitlines()[0]}")
+
+    def inbox(self, task: dict, title: str, body: str) -> None:
+        with (self.repo / ".loop" / "owner-inbox.md").open("a", encoding="utf-8") as inbox:
+            inbox.write(f"\n## {_now()} {task.get('id', '?')}: {title}\n\n{body}\n")
 
     def notify(self, message: str) -> None:
         command = os.environ.get("HERDR_LOOP_NOTIFY")
