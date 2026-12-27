@@ -703,6 +703,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
     def _recover_one(self, directory: Path, current_generation: dict) -> dict:
         request = read_json(directory / "request.json")
         state = request.get("state")
+        if state == "interrupted_unknown" and self._result_exists(request["job_id"]):
+            state = None  # delivery was unknown, but the worker had the task: take its late result
         if state in {"finished", "cancelled", "protocol_incomplete", "interrupted_unknown", "not_sent"}:
             if (
                 state == "finished"

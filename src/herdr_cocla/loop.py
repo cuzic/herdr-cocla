@@ -32,6 +32,7 @@ SEND_BACK_CAUSES = {"verify", "policy"}
 ACTIVE = {"running", "reviewing"}
 SPEC_BYTES = 60_000
 PUT_OFF_NOTICE = 3600
+LATE_RESULT_WAIT = 7200  # as long as an implement job may take
 TASK_STATE_KEYS = ("state", "attempts", "history", "run", "reason", "pr")
 QUEUE_STATE_KEYS = ("consecutive_failed", "halted")
 
@@ -380,6 +381,8 @@ class Driver:
     # ---- collecting results --------------------------------------------------------------------
     def advance(self, task: dict) -> None:
         run = task["run"]
+        if run.get("late_job"):
+            return self.late_result(task)
         if not run.get("request"):  # a submission put off to this pass
             if self.blocked():
                 return
@@ -410,7 +413,38 @@ class Driver:
             run.update(continue_job=None, feedback=None, worktree=run["wait_repo"])
             self.note(task, f"verified and committed {(reply.get('commit') or {}).get('sha')}")
             return self.later_or_now(task, "review")
+        if (reply.get("error") or {}).get("code") == "interrupted_unknown" and reply.get("job_id"):
+            # Delivery unknown (hc restarted): the worker may have the task and finish it. Wait for it.
+            task["history"][-1]["cause"] = "interrupted_unknown"
+            run.update(late_job=reply["job_id"], late_since=int(time.time()))
+            return self.note(task, f"delivery of job {reply['job_id']} unknown; waiting for a late result")
         self.failed_attempt(task, reply.get("failure") or {"cause": "error", "retryable": True}, reply)
+
+    def late_result(self, task: dict) -> None:
+        """Take a late result of a job whose delivery was unknown, or give up and retry."""
+        run = task["run"]
+        job = run["late_job"]
+        _cli("job", "recover", job)
+        code, got = _cli("job", "get", job)
+        request = got.get("request") or {}
+        result = got.get("result") or {}
+        check = result.get("git_check") or {}
+        if code == 0 and request.get("state") == "finished" and result.get("status") == "completed" and check.get("ok"):
+            run.pop("late_job", None)
+            run.pop("late_since", None)
+            run["continue_job"] = job
+            run["feedback"] = (f"Job {job} finished, but its result was lost in delivery. Its summary:\n"
+                               f"{result.get('summary', '')}\nIts changes are in the worktree: check them, run"
+                               " the checks again, and finish.")
+            self.note(task, f"late result of job {job} taken; sent back to finish it")
+            return self.later_or_now(task, "implement")
+        if code == 0 and request.get("state") in {"running", "recovered_waiting", "interrupted_unknown"} \
+                and time.time() - run.get("late_since", 0) < LATE_RESULT_WAIT:
+            return  # the worker may still be on it
+        run.pop("late_job", None)
+        run.pop("late_since", None)
+        self.note(task, f"no usable late result from job {job} ({request.get('state') or got.get('error')})")
+        self.failed_attempt(task, {"cause": "timeout", "retryable": True}, got)
 
     def reviewed(self, task: dict, reply: dict) -> None:
         if reply.get("ok") is not True:

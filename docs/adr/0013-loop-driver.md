@@ -63,6 +63,7 @@
 - その他の retryable → 同じ AI でやり直す。
   - その前に、worktree を `git reset --hard` と `git clean -fd` で戻す。この worktree はループ専用。そのフォルダが独立した worktree でなければ（親のチェックアウトを巻き込むので）戻さずに failed にする。
   - 戻す前に、このタスクで使った worker をすべて `stop` する（0.7.5）。timeout や送達不明（interrupted_unknown）の worker は、まだ worktree に書いていることがあるため。止めるのは targets と review のすべて（targets_used だけでは、todo に戻したタスクや送信結果が不明な投入の worker が漏れる）。止められなければ戻さず、試行に数えずに次の周へ回し、1 時間続いたらオーナーに 1 度知らせる。このため戻すたびに worker は新しく起動し、会話は引き継がない。
+  - 送達が不明（interrupted_unknown。hc の再起動など）なら、すぐには再試行しない（0.7.6）。worker が依頼を受け取って作業を続けていることがあるため。最長 2 時間、毎周 `job recover` と `job get` でその job を見て、遅れて届いた result.json が completed で Git チェックも通れば、その job から `--continue-from` で同じ worker に仕上げを頼む（verify・commit は通常どおり wait で行う）。届かなければ、通常の timeout として（worker を止めてから戻し）再試行する。
 - 同じ AI で同じ cause が 3 回続いたら、次の AI に回す。
 - targets を使い切るか、implement が 8 回になったら failed にする。
 - needs_input は blocked_owner にし、worker の質問を owner-inbox に書く。
