@@ -1,4 +1,5 @@
 """Job durations and rate limits, ownerless stale locks, queue directory cleanup."""
+import fcntl
 import os
 import time
 import unittest
@@ -59,9 +60,20 @@ class P2Tests(unittest.TestCase):
             (reviews / name / "requests").mkdir()
             if pending:
                 atomic_json(reviews / name / "requests" / "review-0.json", {"id": "review-0", "task": "t"})
+        (reviews / "notaqueue").mkdir()
         with patch("pathlib.Path.home", return_value=self.root):
+            self.assertEqual(cleanup_queues(30), [])  # a repository gone just now may come back
+            old = time.time() - 2 * 86400
+            for path in [*reviews.rglob("*"), *reviews.iterdir()]:
+                os.utime(path, (old, old), follow_symlinks=False)
             self.assertEqual(cleanup_queues(30), ["gone"])
-        self.assertEqual(sorted(p.name for p in reviews.iterdir()), ["busy", "live"])
+            busy = os.open(reviews / "live" / ".control.lock", os.O_CREAT | os.O_RDWR)
+            fcntl.flock(busy, fcntl.LOCK_EX)  # a broker being started
+            try:
+                self.assertEqual(cleanup_queues(1), [])
+            finally:
+                os.close(busy)
+        self.assertEqual(sorted(p.name for p in reviews.iterdir()), ["busy", "live", "notaqueue"])
 
 
 if __name__ == "__main__":

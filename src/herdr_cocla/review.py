@@ -702,26 +702,54 @@ def _end_leftovers(processes: dict[int, str], grace: float = 5) -> list[int]:
 
 
 def cleanup_queues(retention_days: int) -> list[str]:
-    """Remove idle queue directories whose repository is gone, or untouched for retention_days."""
+    """Remove idle queues whose repository has been gone a day, or untouched for retention_days.
+
+    A queue is skipped while its control lock is held (a broker starting or restarting) or a
+    broker runs. It is renamed away before it is checked again and removed, so a request
+    written meanwhile is either seen (and the queue put back) or lands in a fresh queue.
+    """
+    import fcntl
+
     root = Path.home() / "herdr-cocla-reviews"
-    cutoff = time.time() - retention_days * 86400
+    now = time.time()
     removed = []
     for queue in sorted(root.iterdir()) if root.is_dir() else []:
-        if not queue.is_dir() or queue.is_symlink():
+        if queue.is_symlink() or not queue.is_dir() or queue.name.startswith("."):
             continue
+        if not (queue / ".broker-binding.json").is_file() and not (queue / "requests").is_dir():
+            continue  # not a queue
         try:
             binding = read_json(queue / ".broker-binding.json", max_bytes=4096, restrict_permissions=False)
         except CoclaError:
             binding = {}
         repo = binding.get("repo") if isinstance(binding.get("repo"), str) else None
-        if ReviewBroker(queue, Path(repo or queue), "cleanup", require_repo=False).is_running():
+        try:
+            control = os.open(queue / ".control.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError:
             continue
-        if any(_count(queue / name) for name in ("requests", "inflight")):
-            continue  # someone still waits on these
-        newest = max((path.lstat().st_mtime for path in queue.rglob("*")), default=queue.lstat().st_mtime)
-        if (repo and not Path(repo).is_dir()) or newest < cutoff:
-            shutil.rmtree(queue)
+        try:
+            try:
+                fcntl.flock(control, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # a broker is being started or restarted
+            if ReviewBroker(queue, Path(repo or queue), "cleanup", require_repo=False).is_running():
+                continue
+            if _count(queue / "requests") or _count(queue / "inflight"):
+                continue  # someone still waits on these
+            newest = max((path.lstat().st_mtime for path in queue.rglob("*")), default=queue.lstat().st_mtime)
+            age = now - newest
+            if not ((repo and not Path(repo).is_dir() and age > 86400) or age > retention_days * 86400):
+                continue
+            doomed = root / f".removing-{queue.name}-{uuid.uuid4().hex}"
+            queue.rename(doomed)
+            if _count(doomed / "requests") or _count(doomed / "inflight"):
+                if not queue.exists():
+                    doomed.rename(queue)  # a request arrived just now
+                continue
+            shutil.rmtree(doomed)
             removed.append(queue.name)
+        finally:
+            os.close(control)
     return removed
 
 

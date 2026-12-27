@@ -106,21 +106,8 @@ def terminal_lock(root: Path, terminal: str, *, wait_seconds: float = 0) -> Iter
             lock.mkdir(mode=0o700)
             break
         except FileExistsError:
-            owner_file = lock / "owner.json"
-            try:
-                owner = read_json(owner_file, max_bytes=4096)
-                owner_pid = int(owner.get("pid", 0))
-            except (CoclaError, TypeError, ValueError):
-                owner_pid = 0
-            # No owner after a minute: its holder died between mkdir and writing owner.json.
-            ownerless = not owner_pid and _older_than(lock, 60)
-            if ownerless or (owner_pid and not _pid_is_alive(owner_pid)):
-                try:
-                    owner_file.unlink(missing_ok=True)
-                    lock.rmdir()
-                    continue
-                except OSError:
-                    pass
+            if _stale(lock) and _remove_stale(lock):
+                continue
             if time.monotonic() >= deadline:
                 raise CoclaError("session_busy", f"session {terminal} already has an active job")
             time.sleep(0.1)
@@ -133,6 +120,36 @@ def terminal_lock(root: Path, terminal: str, *, wait_seconds: float = 0) -> Iter
             lock.rmdir()
         except OSError:
             pass
+
+
+def _stale(lock: Path) -> bool:
+    """The holder died: its pid is gone, or it never wrote owner.json within a minute."""
+    try:
+        owner_pid = int(read_json(lock / "owner.json", max_bytes=4096).get("pid", 0))
+    except (CoclaError, TypeError, ValueError):
+        owner_pid = 0
+    return not _pid_is_alive(owner_pid) if owner_pid else _older_than(lock, 60)
+
+
+def _remove_stale(lock: Path) -> bool:
+    """Remove a stale lock, deciding again under a guard so two removers cannot take a new holder's lock."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    with (lock.parent / ".expire.guard").open("a") as guard:
+        if fcntl is not None:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        if not lock.exists():
+            return True  # its holder released it meanwhile
+        if not _stale(lock):
+            return False  # a new holder took it meanwhile
+        try:
+            (lock / "owner.json").unlink(missing_ok=True)
+            lock.rmdir()
+            return True
+        except OSError:
+            return False
 
 
 def _older_than(path: Path, seconds: float) -> bool:
