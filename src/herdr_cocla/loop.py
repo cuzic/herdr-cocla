@@ -32,6 +32,7 @@ SEND_BACK_CAUSES = {"verify", "policy"}
 ACTIVE = {"running", "reviewing"}
 SPEC_BYTES = 60_000
 PUT_OFF_NOTICE = 3600
+PR_BODY_CHARS = 60_000  # GitHub refuses bodies over 65,536 characters
 LATE_RESULT_WAIT = 7200  # as long as an implement job may take
 TASK_STATE_KEYS = ("state", "attempts", "history", "run", "reason", "pr")
 QUEUE_STATE_KEYS = ("consecutive_failed", "halted")
@@ -558,9 +559,13 @@ class Driver:
         pushed = _run(["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{run['branch']}"], worktree)
         if pushed.returncode != 0:
             return self.stop_task(task, "failed", f"push failed: {pushed.stderr[-1000:]}")
-        body = self.pr_body(task, review)
-        created = _run(["gh", "pr", "create", "--base", run["base"], "--head", run["branch"],
-                        "--title", f"{task['id']}: {self.title(task)}", "--body", body], worktree)
+        body_file = self.repo / ".loop" / f".pr-body-{task['id']}.md"  # a file: no argument length limit
+        body_file.write_text(self.pr_body(task, review), encoding="utf-8")
+        try:
+            created = _run(["gh", "pr", "create", "--base", run["base"], "--head", run["branch"],
+                            "--title", f"{task['id']}: {self.title(task)}", "--body-file", str(body_file)], worktree)
+        finally:
+            body_file.unlink(missing_ok=True)
         if created.returncode != 0:
             return self.stop_task(task, "failed", f"gh pr create failed: {created.stderr[-1000:]}")
         task["pr"] = created.stdout.strip().splitlines()[-1]
@@ -571,29 +576,39 @@ class Driver:
         """What a person merging needs: who did it, what was checked, and every review finding."""
         run = task["run"]
         result = review.get("result") or {}
-        cell = lambda value: str(value if value is not None else "").replace("|", "\\|").replace("\n", " ").strip()
+
+        def text(value) -> str:  # reviewer text: one line, no @mentions or issue links (closing keywords)
+            return re.sub(r"([@#])", "\\1\u200b", " ".join(str(value if value is not None else "").split()))
+
+        def code(value) -> str:
+            value = " ".join(str(value).split())
+            fence = "`" * (max((len(m) for m in re.findall(r"`+", value)), default=0) + 1)
+            return f"{fence} {value} {fence}"
+
+        attempts = task["attempts"]
         lines = [f"Task {task['id']} ({task['spec']}), by herdr-cocla loop. Not merged by the loop.", "",
                  f"Implemented by: {', '.join(t for t in run['targets_used'] if t != task['review'])}"
-                 f" ({task['attempts']} attempts).", "", "## Verify", ""]
+                 f" ({attempts} attempt{'s' if attempts != 1 else ''}).", "", "## Verify", ""]
         verified = run.get("verified") or []
-        lines += [f"- `{cell(v['cmd'])}`: exit {v['exit_code']} ({v.get('duration_s')} s)" for v in verified] or [
+        lines += [f"- {code(v['cmd'])}: exit {v['exit_code']} ({v.get('duration_s')} s)" for v in verified] or [
             f"- none (`verify` is {'not set' if not task.get('verify') else 'set but no result was kept'})"]
         findings = [f for f in result.get("findings") or [] if isinstance(f, dict)]
-        blocking = lambda f: str(f.get("severity", "")).upper() in {"P0", "P1"}
-        lines += ["", f"## Review by {task['review']}", "", cell(result.get("summary")) or "(no summary)", ""]
-        if findings:
-            lines += ["P0 and P1 block the pull request; P2 and P3 are passed on here for a person to judge.", "",
-                      "| Severity | Blocks | File | Finding |", "|---|---|---|---|"]
-            for f in sorted(findings, key=lambda f: str(f.get("severity", "P9"))):
-                where = cell(f.get("file")) + (f":{f['line']}" if f.get("line") else "")
-                text = cell(f.get("message") or f.get("title") or f.get("summary") or f.get("body"))[:500]
-                lines.append(f"| {cell(f.get('severity')) or '?'} | {'yes' if blocking(f) else 'no'} | {where} | {text} |")
-        else:
-            lines.append("No findings.")
+        lines += ["", f"## Review by {task['review']}", "", text(result.get("summary"))[:5000] or "(no summary)", ""]
         sent_back = sum(e.get("cause") == "review_findings" for e in task.get("history", []))
         if sent_back:
-            lines += ["", f"Earlier reviews sent it back {sent_back} time(s) for P0/P1 findings, since fixed."]
-        return "\n".join(lines) + "\n"
+            lines += [f"Earlier reviews sent it back {sent_back} time(s) for P0/P1 findings, since fixed.", ""]
+        if findings:
+            lines += ["P0 and P1 findings send the task back before a pull request opens; these were passed on"
+                      " for a person to judge.", "", "| Severity | File | Finding |", "|---|---|---|"]
+            for f in sorted(findings, key=lambda f: str(f.get("severity", "P9")).upper()):
+                where = text(f.get("file")) + (f":{text(f['line'])}" if f.get("line") else "")
+                finding = text(f.get("message") or f.get("title") or f.get("summary") or f.get("body"))[:500]
+                lines.append(f"| {text(f.get('severity')) or '?'} | {where.replace('|', chr(92) + '|')}"
+                             f" | {finding.replace('|', chr(92) + '|')} |")
+        else:
+            lines.append("No findings.")
+        body = "\n".join(lines) + "\n"
+        return body if len(body) <= PR_BODY_CHARS else body[:PR_BODY_CHARS] + "\n\n(truncated)\n"
 
     def check_pr(self, task: dict) -> None:
         if not task.get("pr"):

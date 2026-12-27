@@ -104,6 +104,8 @@ class LoopTests(unittest.TestCase):
 
     def run_cmd(self, argv, cwd):
         if argv[0] == "gh":
+            if "--body-file" in argv:
+                argv = [*argv, Path(argv[argv.index("--body-file") + 1]).read_text()]
             self.gh.append(argv)
             out = "https://example.invalid/pr/1\n" if argv[2] == "create" else "OPEN\n"
             return subprocess.CompletedProcess(argv, 0, out, "")
@@ -132,15 +134,15 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.cocla.commands("submit")[-1][2], "codex")
 
         self.cocla.replies.append((0, {"ok": True, "result": {"status": "completed", "summary": "fine", "findings": [
-            {"severity": "P2", "file": "src/config.rs", "line": 1518, "message": "漢字 alias | missing"},
+            {"severity": "P2", "file": "src/config.rs", "line": 1518, "message": "漢字 alias | missing\r@x Fixes #1"},
             {"severity": "P3", "title": "nit"}]}}, None))
         loop.run_once(self.repo)
         task = self.queue()["tasks"][0]
         body = next(c for c in self.gh if c[2] == "create")[-1]
-        self.assertIn("- `true`: exit 0 (0.1 s)", body)
-        self.assertIn("| P2 | no | src/config.rs:1518 | 漢字 alias \\| missing |", body)
-        self.assertIn("| P3 | no |  | nit |", body)
-        self.assertIn("P0 and P1 block", body)
+        self.assertIn("- ` true `: exit 0 (0.1 s)", body)
+        self.assertIn("| P2 | src/config.rs:1518 | 漢字 alias \\| missing @\u200bx Fixes #\u200b1 |", body)
+        self.assertIn("| P3 |  | nit |", body)
+        self.assertFalse(list((self.repo / ".loop").glob(".pr-body-*")))
         self.assertEqual((task["state"], task["pr"]), ("pr_open", "https://example.invalid/pr/1"))
         self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "loop-t1"), "work")
         self.assertIn("--remove-worktree", self.cocla.commands("stop")[-1])
