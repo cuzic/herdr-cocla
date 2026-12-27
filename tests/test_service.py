@@ -37,6 +37,9 @@ class FakeHc:
         self.terminals[address] = {"state": "live", "status": {"app": app, "state": "done"}, "turn": 0}
         return {"address": address}
 
+    def read(self, terminal):
+        return {"text": "Hooks need review\n> Continue without trusting"}
+
     def get(self, terminal):
         if terminal not in self.terminals:
             raise CoclaError("hc_failed", "missing terminal")
@@ -138,7 +141,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(record["agent"], "codex")
         self.assertNotIn("observation", record)
         self.assertEqual(self.fake.started[-1], (
-            "codex", "gpt-5.5", ["--sandbox", "workspace-write", "--add-dir", str(self.service.jobs)],
+            "codex", "gpt-5.5", ["--sandbox", "workspace-write", "--add-dir", str(self.service.jobs),
+                                 "-c", "check_for_update_on_startup=false"],
         ))
         self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
         response = self.service.delegate("codex-review", "review", "Review this")
@@ -149,7 +153,11 @@ class ServiceTests(unittest.TestCase):
     @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
     def test_codex_worker_defaults_to_workspace_write_and_rejects_read_only(self, which):
         self.service.start_session("codex-a", self.root, agent="codex")
-        self.assertEqual(self.fake.started[-1][2], ["--sandbox", "workspace-write", "--add-dir", str(self.service.jobs)])
+        self.assertEqual(self.fake.started[-1][2], ["--sandbox", "workspace-write", "--add-dir", str(self.service.jobs),
+                                                    "-c", "check_for_update_on_startup=false"])
+        self.service.config.codex_worker_args = ["-c", "check_for_update_on_startup=true"]  # the owner's wins
+        self.service.start_session("codex-c", self.root, agent="codex")
+        self.assertEqual(self.fake.started[-1][2].count("-c"), 1)
         self.service.config.codex_worker_args = ["-s", "read-only"]
         with self.assertRaises(CoclaError) as raised:
             self.service.start_session("codex-b", self.root, agent="codex")
@@ -218,6 +226,7 @@ class ServiceTests(unittest.TestCase):
             self.service.delegate("reviewer", "consult", "Question")
         self.assertEqual(caught.exception.code, "agent_status_unavailable")
         self.assertIn(f"hc read {self.session['terminal']}", caught.exception.message)
+        self.assertIn("Hooks need review", caught.exception.details["screen_untrusted"])
         self.assertEqual(self.fake.sent, [])
 
     def test_done_agent_status_is_ready(self):

@@ -115,7 +115,11 @@ Notes:
 - A Codex worker writes `result.json` outside its workspace. herdr-cocla therefore
   starts it with `--add-dir <state>/jobs` and, unless `codex_worker_args` selects a
   sandbox, `--sandbox workspace-write`. `--sandbox read-only` is refused because
-  Codex then exits on `--add-dir`.
+  Codex then exits on `--add-dir`. It also adds `-c check_for_update_on_startup=false`, so an
+  update notice does not stop a worker at startup; `codex_worker_args` naming that key wins.
+  Dialogs that need the owner's decision, such as "Hooks need review", are never answered:
+  the job fails with `trust_prompt`, and the loop writes the worker's screen to
+  `.loop/owner-inbox.md` and moves on to the next target.
 - Muse Code writes `result.json` through its own approval policy. If it asks for
   approval, attach and decide there.
 - Worker defaults are configurable with `codex_command`, `muse_command`,

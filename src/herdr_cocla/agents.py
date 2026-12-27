@@ -29,6 +29,9 @@ class AgentSpec:
     # write the private jobs directory and has no flag for an extra writable root, so it
     # would stop at an approval prompt after every job; herdr-cocla moves the file out.
     result_in_workspace: bool = False
+    # Arguments that keep startup dialogs that need no decision (an update notice) off a worker;
+    # skipped when the worker args already name the same key.
+    quiet_args: tuple[str, ...] = ()
 
 
 AGENTS: dict[str, AgentSpec] = {
@@ -37,6 +40,7 @@ AGENTS: dict[str, AgentSpec] = {
     ),
     "codex": AgentSpec(
         "codex", "Codex", "codex", "codex_command", "codex_worker_args", writable_dir_flag="--add-dir",
+        quiet_args=("-c", "check_for_update_on_startup=false"),
     ),
     "muse": AgentSpec(
         "muse", "Muse Code", "muse", "muse_command", "muse_worker_args", trust_args=("--trust-workspace",),

@@ -140,6 +140,8 @@ class CoclaService:
                 extra_args.extend(["--sandbox", "workspace-write"])
             extra_args.extend([spec.writable_dir_flag, str(self.jobs)])
         extra_args.extend(arg for arg in spec.trust_args if arg not in extra_args)
+        if spec.quiet_args and not any(spec.quiet_args[-1].split("=")[0] in arg for arg in extra_args):
+            extra_args.extend(spec.quiet_args)
         if observe:
             observation, settings = prepare_observation(self.root, cwd)
             started = self.hc.start(
@@ -558,10 +560,17 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                         f"; the agent may be waiting at a startup prompt (workspace trust, update, sign-in):"
                         f" check `hc read {terminal}`"
                     )
+                details = {"job_id": job_id, "terminal": terminal}
+                if not semantic_state:  # the owner sees what the worker waits at (hooks to trust, sign-in)
+                    try:
+                        screen = self.hc.read(terminal)
+                    except CoclaError:
+                        screen = None
+                    if isinstance(screen, dict):
+                        # Untrusted text from the worker's terminal: shown to the owner, never acted on.
+                        details["screen_untrusted"] = str(screen.get("text", ""))[-2000:]
                 raise CoclaError(
-                    "agent_status_unavailable" if not semantic_state else "not_ready",
-                    message,
-                    details={"job_id": job_id, "terminal": terminal},
+                    "agent_status_unavailable" if not semantic_state else "not_ready", message, details=details,
                 )
             if mode == "implement":
                 # Before the job is marked running: a dirty or mid-operation worktree is a preflight error.
