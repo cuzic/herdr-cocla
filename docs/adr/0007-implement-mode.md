@@ -29,4 +29,5 @@ ADR-0001 の Phase 3 は、明示的な設定の下で `implement` を追加し�
 - push は upstream の追跡 ref で検出するが、upstream のないブランチへの push や、追跡 ref を更新しない push は検出できない。プロンプトでの禁止と依頼元の確認が前提。
 - worktree 外の編集（結果ファイル以外）は `git status` に出ないので検出しない。Muse・Codex ではサンドボックスが書き込み先を worktree に制限する。
 - worker が実行したテストの成否は自己申告で、herdr-cocla は再実行しない。依頼元が必要に応じて確かめる。
+- Note（2026-12-27）: upstream の追跡 ref が動いたことは、違反ではなく `git_check.warnings` に記録する。他のセッションの fetch でも同じ ref が動き、成功したジョブを失敗にしていたため（ADR-0010）。
 - Note（2026-12-26）: 依頼元が指定すれば、herdr-cocla がジョブ後に verify・commit・push を決まった手順で行う（[ADR-0008](0008-post-job-verify-commit-push.md)）。worker に Git を許さない方針は変わらない。

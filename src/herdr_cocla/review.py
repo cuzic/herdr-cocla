@@ -34,7 +34,7 @@ def client_label(client: str) -> str:
 class ReviewWorkflow:
     def __init__(
         self, repo: Path, model: str, *, directory: Path | None = None, session: str | None = None,
-        worker_model: str | None = None,
+        worker_model: str | None = None, require_repo: bool = True,
     ):
         """model is a review target: a Claude alias (opus, sonnet) or a worker agent (claude, codex, muse)."""
         repo = repo.expanduser().resolve()
@@ -47,7 +47,7 @@ class ReviewWorkflow:
         override = os.environ.get("HERDR_REVIEW_QUEUE")
         queue = Path(directory or override or default_queue).expanduser().resolve()
         self.queue_source = "explicit" if directory else "environment" if override else "default"
-        self.broker = ReviewBroker(queue, repo, session)
+        self.broker = ReviewBroker(queue, repo, session, require_repo=require_repo)
         self.model = validate_model(worker_model) if worker_model is not None else default_model
 
     @contextmanager
@@ -72,22 +72,8 @@ class ReviewWorkflow:
             if not binding and self.queue_source == "environment":
                 raise CoclaError("broker_target_unverified", "use --directory to confirm the unbound queue from HERDR_REVIEW_QUEUE")
             record = self.prepare_session(service, attach=False)
-            if running:
-                if binding is None:
-                    raise CoclaError("broker_identity_unavailable", f"broker identity changed for {self.broker.directory}")
-                instance = binding.get("instance")
-                if binding.get("stop_protocol") != 1 or not isinstance(instance, str):
-                    raise CoclaError("legacy_broker", f"stop the legacy broker manually before restarting {self.broker.directory}")
-                if binding.get("state") != "stopped":
-                    atomic_json(self.broker.stop_file(instance), {"instance": instance})
-                deadline = time.monotonic() + timeout
-                while self.broker.is_running():
-                    if time.monotonic() >= deadline:
-                        return {"ok": False, "queue": str(self.broker.directory), "state": "stop_pending", "timed_out": True}
-                    time.sleep(0.1)
-                final = read_json(self.broker.binding_file, max_bytes=4096)
-                if final.get("instance") != instance or final.get("state") != "stopped":
-                    raise CoclaError("broker_stop_unconfirmed", "broker exited without confirming a clean stop")
+            if running and not self._stop_broker(binding, timeout):
+                return {"ok": False, "queue": str(self.broker.directory), "state": "stop_pending", "timed_out": True}
             try:
                 with terminal_lock(service.root, record["terminal"], wait_seconds=min(timeout, 5)):
                     pass
@@ -98,6 +84,93 @@ class ReviewWorkflow:
                                  details={"queue": str(self.broker.directory), "state": "stopped"}) from exc
             terminal = self._start_broker(service.hc, self._system_env())
             return {"ok": True, "queue": str(self.broker.directory), "queue_source": self.queue_source, "broker_terminal": terminal}
+
+    def _control_busy(self) -> bool:
+        import fcntl
+
+        try:
+            fd = os.open(self.broker.directory / ".control.lock", os.O_RDWR | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def _stop_broker(self, binding: dict | None, timeout: float) -> bool:
+        """Ask the running broker to stop after its current job; False if it is still running at timeout."""
+        if binding is None:
+            raise CoclaError("broker_identity_unavailable", f"broker identity changed for {self.broker.directory}")
+        instance = binding.get("instance")
+        if binding.get("stop_protocol") != 1 or not isinstance(instance, str):
+            raise CoclaError("legacy_broker", f"stop the legacy broker manually: {self.broker.directory}")
+        if binding.get("state") != "stopped":
+            atomic_json(self.broker.stop_file(instance), {"instance": instance})
+        deadline = time.monotonic() + timeout
+        while self.broker.is_running():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        final = read_json(self.broker.binding_file, max_bytes=4096)
+        if final.get("instance") != instance or final.get("state") != "stopped":
+            raise CoclaError("broker_stop_unconfirmed", "broker exited without confirming a clean stop")
+        return True
+
+    def stop(self, service: CoclaService, *, timeout: float, remove_worktree: bool = False) -> dict:
+        """Stop the queue's broker (after its current job) and worker; forget the session.
+
+        Works when the repository is gone (a removed worktree), the case that leaves workers behind.
+        """
+        reply = {"ok": True, "queue": str(self.broker.directory), "session": self.broker.session}
+        with self._queue_control():
+            if self.broker.is_running():
+                if not self._stop_broker(self._read_binding(), timeout):
+                    return {**reply, "ok": False, "state": "stop_pending", "timed_out": True}
+                reply["broker"] = "stopped"
+            else:
+                reply["broker"] = "not_running"
+            try:
+                record = service.session(self.broker.session)
+            except CoclaError as exc:
+                if exc.code != "session_not_found":
+                    raise
+                record = None
+            if record is not None and Path(record["cwd"]).resolve() != self.broker.repo:
+                raise CoclaError("session_cwd_mismatch", f"session {self.broker.session} serves {record['cwd']}, not this repository")
+            if record is not None:
+                terminal = record["terminal"]
+                with terminal_lock(service.root, terminal, wait_seconds=min(timeout, 5)):
+                    try:
+                        service.hc.kill(terminal)
+                        reply["worker"] = f"killed {terminal}"
+                    except CoclaError as exc:
+                        if exc.details.get("hc_kind") not in {"not_found", "finished"}:
+                            raise
+                        reply["worker"] = f"already gone {terminal}"
+                    service.forget_session(self.broker.session)
+            else:
+                reply["worker"] = "not_registered"
+        if remove_worktree:
+            reply["worktree"] = self._remove_worktree()
+        return reply
+
+    def _remove_worktree(self) -> str:
+        from . import gitguard
+
+        repo = self.broker.repo
+        if not repo.exists():
+            return "already removed"
+        main = gitguard.main_checkout(repo)
+        if main == repo:
+            raise CoclaError("not_a_linked_worktree", f"{repo} is the main checkout; refusing to remove it")
+        # No --force: a worktree with changes stays, and git says why.
+        completed = gitguard._git(main, "worktree", "remove", str(repo), check=False)
+        if completed.returncode != 0:
+            raise CoclaError("worktree_not_removed", completed.stderr.strip()[:500], details={"worktree": str(repo)})
+        return "removed"
 
     def prepare_session(self, service: CoclaService, *, attach: bool) -> dict:
         session = self.broker.session
@@ -407,24 +480,60 @@ class ReviewWorkflow:
             file=sys.stderr,
         )
 
-    def wait(self, request_id: str, after: Callable[[dict], dict] | None = None) -> int:
+    def wait(self, request_id: str, after: Callable[[dict], dict] | None = None, timeout: int | None = None) -> int:
         if not REQUEST_ID.fullmatch(request_id):
             raise CoclaError("invalid_request_id", "invalid request ID")
-        return self._wait(request_id, self._wait_timeout(), after)
+        return self._wait(request_id, self._wait_timeout() if timeout is None else timeout, after)
+
+    def request_state(self, request_id: str) -> dict:
+        """Where a request without a result is: queued, running, or broker_dead (nobody will answer)."""
+        name = f"{request_id}.json"
+        queued = (self.broker.inbox / name).exists()
+        claim = self.broker.inflight / name
+        job_id = None
+        try:
+            job_id = read_json(claim, max_bytes=4096).get("job_id")
+        except CoclaError:
+            pass
+        if not queued and job_id is None:
+            return {"state": "unknown"}
+        # A restart or auto-start holds the control lock while no broker runs yet.
+        if not self.broker.is_running() and not self._control_busy():
+            return {"state": "broker_dead", "job_id": job_id, "queued": queued}
+        return {"state": "running" if job_id else "queued", "job_id": job_id}
 
     def _wait(self, request_id: str, timeout: int, after: Callable[[dict], dict] | None = None) -> int:
         """Print the reply when it arrives; after (the post-job steps) may extend it first."""
         result = self.broker.results / f"{request_id}.json"
         print(f"Waiting for {request_id}: {result}", file=sys.stderr, flush=True)
         deadline = time.monotonic() + timeout
+        next_state_check = time.monotonic()
         try:
             while True:
                 try:
                     payload = result.read_text(encoding="utf-8")
                 except FileNotFoundError:
-                    if time.monotonic() >= deadline:
-                        print(f"Still pending. Use wait with ID {request_id}.", file=sys.stderr)
-                        return 3
+                    now = time.monotonic()
+                    if now >= deadline or now >= next_state_check:
+                        state = self.request_state(request_id)
+                        if result.exists():
+                            continue
+                        if state["state"] == "broker_dead":
+                            print(json.dumps({"ok": False, "id": request_id, **state}, ensure_ascii=False, indent=2))
+                            if state.get("queued"):
+                                hint = ("The request is still queued and runs when a broker serves the queue again"
+                                        " (herdr-cocla broker-restart, or the next submit): then wait again."
+                                        " Do not submit it again.")
+                            else:
+                                hint = (f"Its job may have run: herdr-cocla job recover {state.get('job_id')} and"
+                                        f" herdr-cocla job get {state.get('job_id')} before deciding to submit again.")
+                            print(f"No broker serves {self.broker.directory}. {hint}", file=sys.stderr)
+                            return 4
+                        next_state_check = now + 10
+                        if now >= deadline:
+                            print(json.dumps({"ok": False, "id": request_id, **state}, ensure_ascii=False, indent=2))
+                            print(f"Still pending. Use wait with ID {request_id}.", file=sys.stderr)
+                            return 3
                     time.sleep(0.25)
                 else:
                     reply = json.loads(payload)

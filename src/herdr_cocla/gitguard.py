@@ -172,8 +172,10 @@ def verify(cwd: Path, before: dict) -> dict:
         violations.append(f"HEAD moved from {before['head']} to {after['head']}")
     if after["branch"] != before["branch"]:
         violations.append(f"branch changed from {before['branch']} to {after['branch']}")
+    warnings = []
     if before.get("upstream_ref") and after["upstream"] != before.get("upstream"):
-        violations.append(f"upstream {before['upstream_ref']} moved from {before['upstream']} to {after['upstream']}")
+        # Not a violation: any session's fetch moves the shared remote-tracking ref too.
+        warnings.append(f"upstream {before['upstream_ref']} moved from {before['upstream']} to {after['upstream']}")
     staged = [item["path"] for item in observed if item["index"] not in {" ", "?"}]
     if staged:
         violations.append(f"changes were staged: {', '.join(staged[:20])}")
@@ -185,6 +187,7 @@ def verify(cwd: Path, before: dict) -> dict:
         "head_after": after["head"],
         "branch": before["branch"],
         "violations": violations,
+        "warnings": warnings,
         "sandbox_residue_removed": residue,
         "files_changed": sorted({item["path"] for item in observed}),
         "changes": observed,
@@ -196,16 +199,21 @@ def verify(cwd: Path, before: dict) -> dict:
 WORKTREE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
 
 
+def main_checkout(repo: Path) -> Path:
+    """The repository's main checkout, whichever of its worktrees REPO is in."""
+    top = Path(_git(repo.expanduser(), "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    first = _git(top, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+    if "bare" in first[:3]:
+        raise CoclaError("invalid_repo", "the repository has no main checkout (bare)")
+    return Path(first[0].removeprefix("worktree ")).resolve()
+
+
 def worktree_path(repo: Path, name: str) -> tuple[Path, Path]:
     """(main checkout, worktree path) for NAME; reads Git only."""
     if not WORKTREE_NAME.fullmatch(name):
         raise CoclaError("invalid_worktree_name", "worktree name: lowercase letters, digits, '_' and '-'")
-    top = Path(_git(repo.expanduser(), "rev-parse", "--show-toplevel").stdout.strip()).resolve()
-    first = _git(top, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
-    if "bare" in first[:3]:
-        raise CoclaError("invalid_repo", "--worktree needs a repository with a main checkout, not a bare one")
     # Nested worktrees belong to the main checkout, not to another worktree.
-    main = Path(first[0].removeprefix("worktree ")).resolve()
+    main = main_checkout(repo)
     return main, main / ".worktrees" / f"{main.name}-{name}"
 
 

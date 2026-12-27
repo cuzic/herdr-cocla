@@ -79,10 +79,19 @@ Running several workers at once (when you lead a larger task):
    Each prints `{id, repo, target, wait}`. Keep them.
 3. Collect each result by running its `wait` argv (add `--verify`, `--commit-message-file`
    and `--push` there; they cannot be given to `submit --no-wait`). Exit 3 means still
-   pending: run the same `wait` again later.
+   pending (`state`: queued or running): run the same `wait` again later. Exit 4
+   (`broker_dead`) means nobody will answer: run `herdr-cocla job recover JOB_ID` when a
+   `job_id` is given, then decide whether to submit again.
 4. Check every reply yourself (`ok`, `result.status`, `git_check`, `verify`), then merge
    or cherry-pick the branches into the user's branch only as the user allows. Ask
    another worker to review a part before you integrate it when the change is risky.
+5. When a part is done, stop its worker: `herdr-cocla stop WORKTREE TARGET
+   --remove-worktree` (keeps the branch; refuses a worktree with changes). Workers and
+   brokers otherwise keep running, and `git worktree remove` alone does not stop them.
+
+Use `--worktree` for every implement part rather than worktrees made elsewhere: those
+stop at Codex's trust prompt (`not_sent` / `agent_status_unavailable`). Never send two
+implement jobs to one worktree; the second fails with `worktree_busy`.
 
 Example:
 

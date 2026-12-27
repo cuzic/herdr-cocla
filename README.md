@@ -216,11 +216,19 @@ herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo 
   trusted checkout needs no new trust prompt (Muse workers start with `--trust-workspace`).
   Tools that search parent directories (a Cargo workspace member without its own
   `[workspace]`, for example) may see the outer checkout.
-- Remove finished worktrees with `git worktree remove` and stop their workers with
-  `hc kill TERMINAL` (`herdr-cocla status` lists them).
+- When a part is done, `herdr-cocla stop WORKTREE TARGET --remove-worktree` stops the
+  broker (after its current job), kills the worker, forgets the session and removes the
+  worktree (never forced; the branch stays). It also works after the worktree is gone. A
+  broker also stops by itself within 30 s once its repository or worker is gone.
+- `wait --timeout N` waits N seconds. On exit 3 (still pending) or 4 (`broker_dead`: no
+  broker serves the queue, so nobody will answer) it prints `{ok: false, id, state,
+  job_id}`, with `state` one of `queued`, `running`, `broker_dead`.
+- Only one implement job may run in a worktree at a time, whichever the worker; another
+  fails with `worktree_busy`.
 
 See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-job-verify-commit-push.md)
-and [ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md).
+[ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md) and
+[ADR-0010](docs/adr/0010-stopping-and-dead-brokers.md).
 
 ## Quick start
 

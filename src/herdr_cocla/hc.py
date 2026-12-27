@@ -192,6 +192,9 @@ class HcClient:
     def attach(self, terminal: str) -> None:
         self._run(["attach", terminal], capture=False, timeout=7 * 24 * 3600)
 
+    def kill(self, terminal: str) -> None:
+        self._run(["kill", terminal], timeout=20)
+
     def interrupt(self, terminal: str) -> dict:
         return self._run(["interrupt", "--json", terminal], timeout=20)
 

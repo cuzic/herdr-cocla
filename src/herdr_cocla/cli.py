@@ -120,6 +120,12 @@ def _parser() -> argparse.ArgumentParser:
     review_wait.add_argument("repo")
     review_wait.add_argument("model", choices=TARGETS, metavar="TARGET")
     review_wait.add_argument("request_id")
+    review_wait.add_argument("--timeout", type=int, help="seconds to wait (default: HERDR_REVIEW_WAIT_SECONDS)")
+    stop = sub.add_parser("stop", help="stop a queue's broker and worker, and forget its session")
+    stop.add_argument("repo")
+    stop.add_argument("model", choices=TARGETS, metavar="TARGET")
+    stop.add_argument("--remove-worktree", action="store_true", help="then git worktree remove REPO (never forced)")
+    stop.add_argument("--timeout", type=float, default=60, help="seconds to wait for the current job (default 60)")
     for command in (submit, review_wait):
         steps = command.add_argument_group(
             "after an implement job", "run by this process once the job passed the Git check (ADR-0008)",
@@ -304,7 +310,9 @@ def main(argv: list[str] | None = None) -> int:
                         "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
                     )
                 return workflow.submit(args.task, service_factory, mode=args.mode, after=after, wait=not args.no_wait)
-            return workflow.wait(args.request_id, after)
+            if args.timeout is not None and args.timeout < 0:
+                raise CoclaError("invalid_timeout", "--timeout must be nonnegative")
+            return workflow.wait(args.request_id, after, args.timeout)
         try:
             config = Config.load()
         except (OSError, ValueError) as exc:
@@ -335,6 +343,15 @@ def main(argv: list[str] | None = None) -> int:
                 workflow = ReviewWorkflow(Path(args.repo), args.model, directory=args.directory, session=args.session)
                 result = workflow.restart(service, timeout=args.timeout)
                 _print(result, args.json)
+                return 3 if result.get("timed_out") else 0
+            if args.command == "stop":
+                from .review import ReviewWorkflow
+
+                if not math.isfinite(args.timeout) or args.timeout < 0:
+                    raise CoclaError("invalid_timeout", "--timeout must be a finite nonnegative number")
+                workflow = ReviewWorkflow(Path(args.repo), args.model, require_repo=False)
+                result = workflow.stop(service, timeout=args.timeout, remove_worktree=args.remove_worktree)
+                _print(result, True)
                 return 3 if result.get("timed_out") else 0
             if args.command in {"launch", "serve"}:
                 from .review import ReviewWorkflow
@@ -390,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if result.get("ok", True) else 1
     except (CoclaError, OSError) as exc:
         if isinstance(exc, OSError):
-            if args.command not in {"broker-restart", "status", "launch"}:
+            if args.command not in {"broker-restart", "status", "launch", "stop"}:
                 raise
             exc = CoclaError("operation_io_error", str(exc))
         noninteractive = args.command in {"broker-restart", "status"} or (
