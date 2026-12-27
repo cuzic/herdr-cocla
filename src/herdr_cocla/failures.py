@@ -10,7 +10,7 @@ from __future__ import annotations
 # Error codes from delegate, the broker and wait, by cause.
 CODES = {
     "trust_prompt": {"agent_status_unavailable"},
-    "busy": {"not_ready", "session_busy", "broker_busy", "broker_stopping"},
+    "busy": {"not_ready", "session_busy", "broker_busy", "broker_stopping", "capacity"},
     "timeout": {"job_timeout", "protocol_incomplete", "hc_timeout", "interrupted_unknown"},
     "broker_dead": {"broker_dead"},
     "worktree": {"worktree_busy", "worktree_dirty", "not_worktree_root", "git_operation_in_progress"},

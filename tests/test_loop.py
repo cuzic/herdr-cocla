@@ -24,10 +24,13 @@ class FakeCocla:
         self.calls = []
         self.replies = []  # (exit code, reply, worktree edit) per wait
         self.count = 0
+        self.submit_errors = []  # error codes for the next submits
 
     def __call__(self, *args, env=None):
         self.calls.append(args)
         command = args[0]
+        if command == "submit" and self.submit_errors:
+            return 1, {"ok": False, "error": {"code": self.submit_errors.pop(0), "message": "x"}}
         if command == "submit":
             self.count += 1
             repo = Path(args[1])
@@ -246,6 +249,52 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
         self.assertEqual(self.cocla.calls, [])
 
+
+    def test_capacity_puts_the_submit_off_without_using_an_attempt(self):
+        self.write_queue([self.task("t1"), self.task("t2")])
+        self.cocla.submit_errors = ["capacity"]
+        result = loop.run_once(self.repo)
+        self.assertEqual(result["stopped"], "max_live_workers reached")
+        self.assertEqual(len(self.cocla.commands("submit")), 1)  # t2 is not tried this pass
+        task, other = self.queue()["tasks"]
+        self.assertEqual((task["state"], task["attempts"], task["history"], other["state"]), ("running", 0, [], "todo"))
+        self.cocla.submit_errors = ["session_busy"]
+        loop.run_once(self.repo)
+        loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertEqual((task["attempts"], task["run"]["request"]), (1, "review-2"))  # t2 started meanwhile and got review-1
+        self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "muse", "muse", "muse"])
+
+    def test_session_names_over_32_characters_are_refused_and_check_reports_them(self):
+        name = "k986-kanji-warnx"  # repo-loop-<id>-sonnet is 33 characters; codex fits
+        self.write_queue([self.task(name), self.task("t1", depends_on=["nope"]), self.task("t1")])
+        report = loop.check(self.repo)
+        self.assertFalse(report["ok"])
+        self.assertIn("repo-loop-k986-kanji-warnx-sonnet would be over 32", report["problems"][name][0])
+        self.assertIn("at most 15 characters", report["problems"][name][0])
+        self.assertIn("depends_on 'nope' is not a task id", report["problems"]["t1"])
+        self.assertEqual(self.cocla.calls, [])
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.write_queue([1, self.task("t1", depends_on="t0"), self.task("t2", state="merged", spec="gone.md")])
+        report = loop.check(self.repo)
+        self.assertIn("0", report["problems"])
+        self.assertIn("depends_on must be a list", report["problems"]["t1"][0])
+        self.assertNotIn("t2", report["problems"])
+        self.write_queue([self.task("t1")])
+        self.assertEqual(loop.check(self.repo), {"ok": True, "tasks": 1, "problems": {}})
+
+    def test_a_long_put_off_is_told_to_the_owner_once(self):
+        loop.run_once(self.repo)  # t1 submitted
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        task = driver.queue["tasks"][0]
+        task["run"]["put_off_since"] = 0
+        with patch.object(loop.Driver, "notify") as notify:
+            driver.submitted(task, "muse", "implement", 1, {"ok": False, "error": {"code": "capacity"}})
+            driver.submitted(task, "muse", "implement", 1, {"ok": False, "error": {"code": "capacity"}})
+        self.assertEqual(notify.call_count, 1)
+        driver.submitted(task, "muse", "implement", 0, {"ok": True, "id": "r", "repo": str(self.repo)})
+        self.assertNotIn("put_off_since", task["run"])
 
     def test_a_task_without_an_id_or_a_half_written_queue_does_not_abort(self):
         self.write_queue([{"state": "todo", "spec": "docs/t1.md"}, self.task("t2")])

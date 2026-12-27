@@ -137,7 +137,9 @@ def _parser() -> argparse.ArgumentParser:
     jobs.add_argument("--limit", type=int, default=100)
     loop = sub.add_parser("loop", help="one pass over REPO/.loop/queue.json: start, check and finish tasks (ADR-0013)")
     loop.add_argument("repo", type=Path)
-    loop.add_argument("--once", action="store_true", required=True, help="run one pass and exit (the only mode)")
+    loop_mode = loop.add_mutually_exclusive_group(required=True)
+    loop_mode.add_argument("--once", action="store_true", help="run one pass and exit")
+    loop_mode.add_argument("--check", action="store_true", help="validate the queue; submit nothing")
     stop = sub.add_parser("stop", help="stop a queue's broker and worker, and forget its session")
     stop.add_argument("repo")
     stop.add_argument("model", choices=TARGETS, metavar="TARGET")
@@ -403,8 +405,12 @@ def main(argv: list[str] | None = None) -> int:
                 _print(result, True)
                 return 0 if result.get("ok", True) else 1
             if args.command == "loop":
-                from .loop import run_once
+                from .loop import check, run_once
 
+                if args.check:
+                    result = check(args.repo)
+                    _print(result, True)
+                    return 0 if result["ok"] else 1
                 _print(run_once(args.repo), True)
                 return 0
             if args.command == "jobs":
