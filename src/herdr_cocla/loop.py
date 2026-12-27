@@ -432,6 +432,8 @@ class Driver:
         if code == 0 and request.get("state") == "finished" and result.get("status") == "completed" and check.get("ok"):
             run.pop("late_job", None)
             run.pop("late_since", None)
+            if task["attempts"] >= MAX_ATTEMPTS:
+                return self.stop_task(task, "failed", f"{MAX_ATTEMPTS} attempts used (job {job} finished late)")
             run["continue_job"] = job
             run["feedback"] = (f"Job {job} finished, but its result was lost in delivery. Its summary:\n"
                                f"{result.get('summary', '')}\nIts changes are in the worktree: check them, run"
@@ -443,6 +445,7 @@ class Driver:
             return  # the worker may still be on it
         run.pop("late_job", None)
         run.pop("late_since", None)
+        run["continue_job"] = None  # the worker may have written after its last check: stop and reset
         self.note(task, f"no usable late result from job {job} ({request.get('state') or got.get('error')})")
         self.failed_attempt(task, {"cause": "timeout", "retryable": True}, got)
 
