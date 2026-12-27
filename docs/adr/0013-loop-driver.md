@@ -16,7 +16,7 @@
 `herdr-cocla loop REPO --once` は、`REPO/.loop/queue.json` を 1 周だけ処理して終わる。
 
 - systemd user timer で 5 分ごとに起動する。例は `docs/systemd/` にある。
-- 常駐はしない。状態は queue.json と git に持つ。
+- 常駐はしない。状態は .loop/state.json と git に持つ（0.7.3 から。下の「状態ファイル」）。
 - `.loop/.lock` の flock で、2 周が重ならないようにする。
 - ドライバは herdr-cocla の client として、CLI の `submit` / `wait` / `cancel` / `stop` を子プロセスで呼ぶ。broker 側には手を入れない。
 
@@ -77,11 +77,11 @@
 
 - `.loop/STOP` または `~/handoffs/STOP` があれば、新しい投入をしない。結果の回収と PR の確認は続ける。
 - 1 時間あたりの投入数を上限（`max_per_hour`、既定 12）までにする。implement とレビューの両方を数える。
-- 連続して 5 タスクが failed になったら、queue.json に `halted` を書いて止め、通知する。オーナーがこのキーを消すと再開する。
+- 連続して 5 タスクが failed になったら、state.json に `halted` を書いて止め、通知する。オーナーがこのキーを消すと再開する。
 
 ## 仕様との違い・補ったところ
 
-- 仕様の「wait --json を待つ」は、常駐しない `--once` とは両立しない。そこで毎周 `wait --timeout 0` で状態を見る。待っている依頼の ID などは、queue.json の `run` に持つ。
+- 仕様の「wait --json を待つ」は、常駐しない `--once` とは両立しない。そこで毎周 `wait --timeout 0` で状態を見る。待っている依頼の ID などは、state.json の `run` に持つ。
 - 仕様の状態 verified / reviewed は、同じ周のうちに次へ進むので保存しない。保存する状態は次のとおり。
   - todo
   - running（implement の結果待ち）
@@ -91,7 +91,7 @@
   - blocked_owner
   - failed
 - 通知のうち hc label はやめた。systemd から動くドライバには自分の端末がない。通知は `HERDR_LOOP_NOTIFY`（コマンドの最後の引数にメッセージ）と owner-inbox で行う。
-- queue.json はドライバが書き換えるが、commit はしない。保存のたびにファイルを読み直し、この周で変えたタスクと `consecutive_failed` / `halted` だけを書き戻すので、周の途中のオーナーの編集は残る。commit するかはオーナーが決める。worktree は origin のブランチから作るので、作業中のチェックアウトが汚れていても構わない。
+- 状態ファイル（0.7.3）: queue.json はオーナーが書く定義だけで、ドライバは書かない。進み具合（タスクごとの `state` `attempts` `history` `run` `reason` `pr` と、`consecutive_failed` `halted`）は `.loop/state.json` に書き、`.git/info/exclude` に入れる。queue.json を Git で追跡していても、マージした変更を `pull --ff-only` で取り込むときにぶつからないようにするため。state.json にあるタスクは、その値が queue.json の同じ項目より優先する。state.json がまだなければ、queue.json にある状態を初回に移す（0.7.2 以前との互換）。保存のたびに state.json を読み直し、この周で変えたタスクと `consecutive_failed` / `halted` だけを書き戻すので、周の途中のオーナーの編集は残る。id のないタスクは状態を持てないので飛ばす（`--check` が報告する）。worktree は origin のブランチから作るので、作業中のチェックアウトが汚れていても構わない。
 - verify の PATH: timer の PATH は細い。次の二つで対応する。
   - queue.json（全体）とタスクに `env` を書ける。`$VAR` と `${VAR}` を展開する。例: `{"PATH": "$HOME/.cargo/bin:$PATH"}`。
   - 例の unit は、ログインシェル（`bash -lc`）で起動する。

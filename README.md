@@ -274,14 +274,19 @@ A failed verify or a protect violation goes back to the same worker on its chang
 limit, trust prompt or sandbox block moves to the next target, as does the same failure three
 times; eight attempts, or every target used, make the task `failed`. `needs_input` makes it
 `blocked_owner`. Both are written to `.loop/owner-inbox.md` and sent to `$HERDR_LOOP_NOTIFY`
-(a command; the message is its last argument). Set the task back to `todo` to retry it.
+(a command; the message is its last argument). Set the task's `state` back to `todo` in
+`.loop/state.json` to retry it.
 `.loop/STOP` or `~/handoffs/STOP` stops new submissions, at most 12 go out an hour
-(`max_per_hour`), and five failed tasks in a row set `halted` in the queue until you remove
-it. See [ADR-0013](docs/adr/0013-loop-driver.md).
+(`max_per_hour`), and five failed tasks in a row set `halted` in `.loop/state.json` until you
+remove it. See [ADR-0013](docs/adr/0013-loop-driver.md).
 
-The driver reads `.loop/queue.json` from REPO's local checkout and never pulls it: a queue change
-merged through a pull request takes effect only once someone fast-forwards that checkout
-(`git -C REPO pull --ff-only`). Until then the driver sees the old queue, or `no_queue`.
+`.loop/queue.json` is yours and can be tracked in Git; the driver never writes it. Its progress
+(`state`, `attempts`, `history`, `run`, `reason`, `pr` per task, and `consecutive_failed`,
+`halted`) goes to `.loop/state.json`, which it adds to `.git/info/exclude`, and which wins
+over the same fields in queue.json. A queue.json from 0.7.2 or earlier, with state in it, is
+moved over on the first pass. The driver reads queue.json from REPO's local checkout and never
+pulls it: a queue change merged through a pull request takes effect once someone runs
+`git -C REPO pull --ff-only`, which no longer conflicts with the loop's progress.
 
 `herdr-cocla loop REPO --check` validates the queue without submitting anything and exits 1 on
 a problem: path patterns, duplicate ids, unknown `depends_on`, missing specs, and ids too long.

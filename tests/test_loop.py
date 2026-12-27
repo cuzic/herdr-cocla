@@ -89,10 +89,12 @@ class LoopTests(unittest.TestCase):
                 "state": "todo", **extra}
 
     def write_queue(self, tasks, **extra):
+        (self.repo / ".loop" / "state.json").unlink(missing_ok=True)
         (self.repo / ".loop" / "queue.json").write_text(json.dumps({"max_parallel": 2, "tasks": tasks, **extra}))
 
     def queue(self):
-        return json.loads((self.repo / ".loop" / "queue.json").read_text())
+        """The queue as the driver sees it: queue.json with state.json over it."""
+        return loop.Driver(self.repo.resolve(), self.repo.resolve() / ".loop" / "queue.json").queue
 
     def run_cmd(self, argv, cwd):
         if argv[0] == "gh":
@@ -234,14 +236,32 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
         self.assertEqual(len(self.cocla.commands("submit")), 1)
 
+    def test_state_lives_in_an_untracked_state_file_and_old_queues_migrate(self):
+        self.write_queue([self.task("t1", state="running", attempts=2, history=[], halted="stop",
+                                    run={"target": 1, "request": "review-old", "kind": "implement"})])
+        git(self.repo, "add", ".loop/queue.json")
+        git(self.repo, "commit", "-q", "-m", "queue")
+        queue_text = (self.repo / ".loop" / "queue.json").read_text()
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        driver.save()  # what a pass does first
+        self.assertEqual(json.loads((self.repo / ".loop" / "state.json").read_text())["tasks"]["t1"]["run"]["request"],
+                         "review-old")
+        driver.queue["tasks"][0]["state"] = "failed"
+        driver.save()
+        self.assertEqual((self.repo / ".loop" / "queue.json").read_text(), queue_text)  # never written
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")  # state.json is excluded: pull stays clean
+        self.assertEqual(self.queue()["tasks"][0]["state"], "failed")  # state.json wins over queue.json
+
     def test_owner_edits_during_a_pass_survive(self):
         driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
         on_disk = self.queue()
         on_disk["tasks"].append(self.task("t9"))
         (self.repo / ".loop" / "queue.json").write_text(json.dumps(on_disk))
+        (self.repo / ".loop" / "state.json").write_text(json.dumps({"tasks": {"t8": {"state": "todo"}}}))
         driver.queue["tasks"][0]["state"] = "blocked_owner"
         driver.save()
         self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "todo"])
+        self.assertIn("t8", json.loads((self.repo / ".loop" / "state.json").read_text())["tasks"])
 
     def test_a_reserved_or_existing_branch_is_refused(self):
         git(self.repo, "branch", "loop-t1")
@@ -299,9 +319,10 @@ class LoopTests(unittest.TestCase):
     def test_a_task_without_an_id_or_a_half_written_queue_does_not_abort(self):
         self.write_queue([{"state": "todo", "spec": "docs/t1.md"}, self.task("t2")])
         result = loop.run_once(self.repo)
-        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "running"])
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["todo", "running"])
+        self.assertIn("1 task(s) without an id skipped", result["actions"])
         driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
-        (self.repo / ".loop" / "queue.json").write_text('{"tasks": [')
+        (self.repo / ".loop" / "state.json").write_text('{"tasks": {')
         driver.queue["tasks"][1]["run"]["request"] = "review-kept"
         driver.save()
         self.assertEqual(self.queue()["tasks"][1]["run"]["request"], "review-kept")
