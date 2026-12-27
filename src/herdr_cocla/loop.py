@@ -34,7 +34,7 @@ SPEC_BYTES = 60_000
 PUT_OFF_NOTICE = 3600
 PR_BODY_CHARS = 60_000  # GitHub refuses bodies over 65,536 characters
 LATE_RESULT_WAIT = 7200  # as long as an implement job may take
-LATE_IDLE_GRACE = 600  # a worker idle (or gone) this long without a result is not coming back to the job
+LATE_IDLE_GRACE = 1200  # idle this long without a result: not coming back (Muse idles during background builds)
 CLI_TIMEOUT = 3 * 3600  # wait runs verify (up to an hour a command); a hung hc must not stall every pass
 TASK_STATE_KEYS = ("state", "attempts", "history", "run", "reason", "pr")
 QUEUE_STATE_KEYS = ("consecutive_failed", "halted")
@@ -408,6 +408,9 @@ class Driver:
         code, reply = _cli(*args, env=self.env(task))
         if code == 3:
             return  # still running
+        if (reply.get("error") or {}).get("code") == "cli_result_unknown":  # e.g. killed mid-verify or mid-commit
+            return self.stop_task(task, "blocked_owner", f"wait for {run['request']} gave no answer"
+                                  f" ({self.error_text(reply)[:300]}); check {run['wait_repo']} before setting it to todo")
         if code == 4:  # no broker: withdraw it so a later submit does not run twice
             _, cancelled = _cli("cancel", run["wait_repo"], run["wait_target"], run["request"])
             if not cancelled.get("withdrawn"):  # it may have run, or still be running
@@ -444,6 +447,7 @@ class Driver:
             run.pop("late_job", None)
             run.pop("late_since", None)
             run.pop("late_idle_since", None)
+            run["continue_job"] = None  # the worktree holds this job's changes, not the one to continue
             self.note(task, f"late result of job {job}: {result.get('status')}")
             return self.failed_attempt(task, classify(result=result), got)  # needs_input reaches the owner
         if code == 0 and request.get("state") == "finished" and result.get("status") == "completed" and check.get("ok"):
@@ -457,11 +461,12 @@ class Driver:
                                " the checks again, and finish.")
             self.note(task, f"late result of job {job} taken; sent back to finish it")
             return self.later_or_now(task, "implement")
-        if worker in {"idle", "gone"}:
+        if worker == "idle":
             run.setdefault("late_idle_since", int(time.time()))
         else:
             run.pop("late_idle_since", None)
-        idle_long = time.time() - run.get("late_idle_since", time.time()) >= LATE_IDLE_GRACE
+        idle_long = worker == "gone" or time.time() - run.get("late_idle_since", time.time()) >= max(
+            LATE_IDLE_GRACE, self.idle_grace())
         if code == 0 and request.get("state") in {"running", "recovered_waiting", "interrupted_unknown"} \
                 and time.time() - run.get("late_since", 0) < LATE_RESULT_WAIT and not idle_long:
             return  # the worker may still be on it
@@ -661,6 +666,15 @@ class Driver:
             self.inbox(task, state, reason)
         if state in {"failed", "blocked_owner", "pr_open"}:
             self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {state}: {reason.splitlines()[0]}")
+
+    @staticmethod
+    def idle_grace() -> int:
+        try:
+            from .config import Config
+
+            return int(Config.load().implement_idle_grace_seconds)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return LATE_IDLE_GRACE
 
     def put_off(self, task: dict, kind: str, why: str) -> None:
         """Leave the submission to the next pass, without using an attempt; tell the owner once after an hour."""

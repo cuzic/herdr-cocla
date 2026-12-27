@@ -716,9 +716,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
 
     def _recover_one(self, directory: Path, current_generation: dict) -> dict:
         outcome = self._recover_job(directory, current_generation)
-        request = read_json(directory / "request.json")
-        if request.get("state") not in {"finished", "cancelled"}:
-            outcome["worker"] = self._worker_state(request.get("terminal"))
+        if outcome.get("state") in {"running", "recovered_waiting", "interrupted_unknown"}:
+            outcome["worker"] = outcome.get("worker") or self._worker_state(read_json(directory / "request.json").get("terminal"))
         return outcome
 
     def _recover_job(self, directory: Path, current_generation: dict) -> dict:
@@ -727,7 +726,7 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         if state in {"interrupted_unknown", "running"} and self._result_exists(request["job_id"]) \
                 and self._worker_state(request.get("terminal")) == "working":
             # A result written mid-turn: check the worktree only once the worker's turn has ended.
-            return {"job_id": request.get("job_id"), "state": state, "changed": False}
+            return {"job_id": request.get("job_id"), "state": state, "changed": False, "worker": "working"}
         if state == "interrupted_unknown" and self._result_exists(request["job_id"]):
             state = None  # delivery was unknown, but the worker had the task: take its late result
         if state in {"finished", "cancelled", "protocol_incomplete", "interrupted_unknown", "not_sent"}:

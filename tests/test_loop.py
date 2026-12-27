@@ -188,7 +188,8 @@ class LoopTests(unittest.TestCase):
         loop.run_once(self.repo)
         self.assertEqual(len(self.cocla.commands("submit")), 1)  # idle, but not yet for long
         now = __import__("time").time() + loop.LATE_IDLE_GRACE + 1
-        with patch("herdr_cocla.loop.time.time", return_value=now):
+        with patch("herdr_cocla.loop.time.time", return_value=now), \
+                patch.object(loop.Driver, "idle_grace", return_value=0):
             loop.run_once(self.repo)
         self.assertNotIn("--continue-from", self.cocla.commands("submit")[-1])  # gave up well before 2 h
         self.cocla.replies.append((1, {"ok": False, "job_id": "j2", "error": {"code": "interrupted_unknown"}}, None))
@@ -198,6 +199,13 @@ class LoopTests(unittest.TestCase):
         loop.run_once(self.repo)
         self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
         self.assertIn("Which API?", (self.repo / ".loop" / "owner-inbox.md").read_text())
+
+    def test_a_wait_without_an_answer_goes_to_the_owner_not_to_a_reset(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((124, {"ok": False, "error": {"code": "cli_result_unknown", "message": "hung"}}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
 
     def test_a_worker_is_stopped_before_its_worktree_is_reset(self):
         # f696: delivery unknown, the worker kept writing; the retry must not reset under it.
