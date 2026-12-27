@@ -227,10 +227,25 @@ herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo 
   job_id}`, with `state` one of `queued`, `running`, `broker_dead`.
 - Only one implement job may run in a worktree at a time, whichever the worker; another
   fails with `worktree_busy`.
+- A failed reply carries `failure: {cause, retryable}` (for example `trust_prompt`,
+  `rate_limit`, `timeout`, `verify`, `policy`, `needs_input`); `retryable` says whether
+  another attempt, perhaps by another worker, may succeed. Choosing that worker is up to you.
+- `herdr-cocla cancel REPO TARGET REQUEST_ID` withdraws a queued request or cancels its job.
+- `herdr-cocla jobs [--state S]` lists jobs. `herdr-cocla cleanup` also forgets finished
+  workers. `submit` refuses a new worker beyond `max_live_workers` (default 8) live ones.
+- On `submit`/`wait`: `--protect PATTERN` fails the job if the worker changed or deleted an
+  existing file matching PATTERN (adding files is fine), `--allowed-paths PATTERN` if it
+  changed anything outside, and `--keep-tests` if a changed Rust file lost `#[test]`
+  functions. `**` spans directories.
+- `submit --mode implement --continue-from JOB_ID` sends a follow-up (for example after
+  `needs_input` or a failed verify) into the same worktree, which may still hold exactly
+  that job's uncommitted changes.
+- A worker still working when an implement job runs out of time is interrupted; the error
+  says `worker_left_working`.
 
 See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-job-verify-commit-push.md)
-[ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md) and
-[ADR-0010](docs/adr/0010-stopping-and-dead-brokers.md).
+[ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md) [ADR-0010](docs/adr/0010-stopping-and-dead-brokers.md) and
+[ADR-0012](docs/adr/0012-unattended-loop-support.md).
 
 ## Quick start
 

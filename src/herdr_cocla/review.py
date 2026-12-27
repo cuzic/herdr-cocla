@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -16,11 +18,12 @@ from .agents import AGENTS, TARGETS, parse_target, validate_model
 from .broker import QUEUE_MODES, REQUEST_ID, ReviewBroker
 from .config import config_path, state_dir
 from .errors import CoclaError
+from .failures import classify
 from .hc import HcClient, TERMINAL_RE
 from .service import CoclaService
 from .observation import read_observation
 from .status import _broker_target
-from .storage import atomic_json, ensure_private_dir, read_json, terminal_lock
+from .storage import atomic_json, ensure_private_dir, process_instance, read_json, terminal_lock
 
 
 BROKER_START_TIMEOUT = 35
@@ -151,6 +154,9 @@ class ReviewWorkflow:
             if record is not None:
                 terminal = record["terminal"]
                 with terminal_lock(service.root, terminal, wait_seconds=min(timeout, 5)):
+                    # Muse Code's TUI runs its session host as a child that outlives hc kill (it is
+                    # reparented to the user's systemd), so note the worker's processes first.
+                    processes = _worker_processes(service.hc, terminal)
                     try:
                         service.hc.kill(terminal)
                         reply["worker"] = f"killed {terminal}"
@@ -158,6 +164,8 @@ class ReviewWorkflow:
                         if exc.details.get("hc_kind") not in {"not_found", "finished"}:
                             raise
                         reply["worker"] = f"already gone {terminal}"
+                    if leftovers := _end_leftovers(processes):
+                        reply["leftover_processes_ended"] = leftovers
                     service.forget_session(self.broker.session)
             else:
                 reply["worker"] = "not_registered"
@@ -443,7 +451,7 @@ class ReviewWorkflow:
 
     def submit(
         self, task: str, service_factory: Callable[[], CoclaService] | None = None, *, mode: str = "review",
-        after: Callable[[dict], dict] | None = None, wait: bool = True,
+        after: Callable[[dict], dict] | None = None, wait: bool = True, continue_from: str | None = None,
     ) -> int:
         """Publish a request and wait. With service_factory, start the worker and broker when none is running."""
         if mode not in QUEUE_MODES:
@@ -460,6 +468,8 @@ class ReviewWorkflow:
             request = {"id": request_id, "task": task}
             if mode != "review":
                 request["mode"] = mode
+            if continue_from:
+                request["continue_from"] = continue_from
             atomic_json(self.broker.inbox / f"{request_id}.json", request)
         except (OSError, UnicodeError) as exc:
             raise CoclaError("request_write_failed", str(exc)) from exc
@@ -471,7 +481,60 @@ class ReviewWorkflow:
             return 0
         return self._wait(request_id, timeout, after)
 
+    def _check_capacity(self, service: CoclaService) -> None:
+        limit = service.config.max_live_workers
+        if not limit:
+            return
+        live = service.live_sessions()
+        if self.broker.session not in live and len(live) >= limit:
+            raise CoclaError(
+                "capacity", f"{len(live)} workers are live (max_live_workers = {limit}); stop finished ones with"
+                " herdr-cocla stop, or raise the limit", details={"live": sorted(live)},
+            )
+
+    def cancel(self, service: CoclaService, request_id: str) -> dict:
+        """Withdraw a queued request, or cancel the job it became."""
+        if not REQUEST_ID.fullmatch(request_id):
+            raise CoclaError("invalid_request_id", "invalid request ID")
+        name = f"{request_id}.json"
+        if (self.broker.results / name).exists():
+            return {"ok": True, "id": request_id, "already_completed": True}
+
+        def claimed() -> str | None:
+            try:
+                return read_json(self.broker.inflight / name, max_bytes=4096).get("job_id")
+            except CoclaError:
+                return None
+
+        job_id = claimed()
+        if job_id is None:
+            try:
+                (self.broker.inbox / name).unlink()
+            except FileNotFoundError:
+                job_id = claimed()  # the broker took it meanwhile
+                if job_id is None:
+                    raise CoclaError("not_found", f"no queued or running request {request_id}") from None
+            else:
+                job_id = claimed()
+                if job_id is None:
+                    atomic_json(self.broker.results / name, {
+                        "id": request_id, **CoclaError("cancelled", "cancelled before it was sent").envelope(),
+                        "failure": classify(result={"status": "cancelled"}),
+                    })
+                    return {"ok": True, "id": request_id, "withdrawn": True}
+        deadline = time.monotonic() + 5
+        while True:  # the broker may have claimed it but not yet created the job
+            try:
+                return {"id": request_id, **service.cancel_job(job_id)}
+            except CoclaError:
+                if (self.broker.results / name).exists():
+                    return {"ok": True, "id": request_id, "already_completed": True}
+                if (service.jobs / job_id).exists() or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
+
     def _auto_start(self, service: CoclaService) -> None:
+        self._check_capacity(service)
         deadline = time.monotonic() + BROKER_START_TIMEOUT
         while True:
             try:
@@ -531,7 +594,8 @@ class ReviewWorkflow:
                         if result.exists():
                             continue
                         if state["state"] == "broker_dead":
-                            print(json.dumps({"ok": False, "id": request_id, **state}, ensure_ascii=False, indent=2))
+                            print(json.dumps({"ok": False, "id": request_id, **state,
+                                              "failure": classify("broker_dead")}, ensure_ascii=False, indent=2))
                             if state.get("queued"):
                                 hint = ("The request is still queued and runs when a broker serves the queue again"
                                         " (herdr-cocla broker-restart, or the next submit): then wait again."
@@ -587,3 +651,51 @@ def restart_all(service: CoclaService, *, timeout: float) -> dict:
         except (CoclaError, OSError, KeyError, TypeError) as exc:
             entry.update({"ok": False, "error": exc.message if isinstance(exc, CoclaError) else repr(exc)})
     return {"ok": all(entry.get("ok", True) for entry in restarted), "queues": restarted}
+
+
+def _worker_processes(hc: HcClient, terminal: str) -> dict[int, str]:
+    """The worker terminal's processes and their descendants, with their start identity (Linux)."""
+    try:
+        state = hc.get(terminal)
+        roots = {state.get("pid"), (state.get("foreground") or {}).get("pid")} - {None}
+        table = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout
+    except (CoclaError, OSError, subprocess.SubprocessError):
+        return {}
+    children: dict[int, list[int]] = {}
+    for line in table.splitlines():
+        try:
+            pid, ppid = (int(field) for field in line.split())
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    found, stack = set(), [pid for pid in roots if isinstance(pid, int)]
+    while stack:
+        pid = stack.pop()
+        if pid not in found:
+            found.add(pid)
+            stack.extend(children.get(pid, []))
+    return {pid: identity for pid in found if (identity := process_instance(pid))}
+
+
+def _end_leftovers(processes: dict[int, str], grace: float = 5) -> list[int]:
+    """SIGTERM, then SIGKILL, the noted processes still alive after the terminal was killed.
+
+    A process is touched only while its start identity still matches, so a reused PID is safe.
+    """
+    def alive() -> list[int]:
+        return [pid for pid, identity in processes.items() if process_instance(pid) == identity]
+
+    deadline = time.monotonic() + 2
+    while alive() and time.monotonic() < deadline:
+        time.sleep(0.1)  # give hc kill a moment to take the whole tree down
+    leftovers = alive()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in alive():
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + grace
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.1)
+    return leftovers

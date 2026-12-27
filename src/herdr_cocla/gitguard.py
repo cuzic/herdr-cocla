@@ -119,14 +119,25 @@ def remove_sandbox_residue(cwd: Path) -> list[str]:
     return removed
 
 
-def snapshot(cwd: Path) -> dict:
-    """Record the worktree before an implement job; it must be a clean worktree root."""
+def snapshot(cwd: Path, continue_from: dict | None = None) -> dict:
+    """Record the worktree before an implement job; it must be a clean worktree root.
+
+    continue_from (an earlier job's git_check) allows exactly that job's uncommitted changes.
+    """
     cwd = cwd.resolve()
     top = Path(_git(cwd, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
     if top != cwd:
         raise CoclaError("not_worktree_root", f"implement jobs need the worktree root as session directory, got {cwd} in {top}")
     residue = remove_sandbox_residue(cwd)
     pending = changes(cwd)
+    if pending and continue_from is not None:
+        head = _git(cwd, "rev-parse", "--verify", "HEAD").stdout.strip()
+        if head != continue_from.get("head_after") or worktree_tree(cwd) != continue_from.get("worktree_tree"):
+            raise CoclaError(
+                "continue_mismatch", "the worktree no longer holds exactly the changes of the job to continue",
+                details={"changes": pending[:50]},
+            )
+        pending = []
     if pending:
         raise CoclaError(
             "worktree_dirty", "implement jobs need a clean worktree; commit or remove the changes first",

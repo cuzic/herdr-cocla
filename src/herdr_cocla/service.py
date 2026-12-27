@@ -276,6 +276,31 @@ class CoclaService:
                 idle_since = None
             time.sleep(min(self.LATE_RESULT_POLL_SECONDS, max(0.0, deadline - now)))
 
+    def _result_exists(self, job_id: str) -> bool:
+        try:
+            self._read_result(job_id)
+            return True
+        except CoclaError:
+            return False
+
+    def _timed_out(self, job_dir: Path, request: dict, terminal: str) -> CoclaError:
+        """Stop a worker still working past the job's time limit, and say so in the error."""
+        working = None
+        try:
+            status = self.hc.get(terminal).get("status")
+            working = (status.get("state") if isinstance(status, dict) else status) in {"working", "blocked"}
+            if working:
+                self.hc.interrupt(terminal)
+        except CoclaError:
+            pass
+        request.update(state="protocol_incomplete", error_code="job_timeout", worker_left_working=working)
+        atomic_json(job_dir / "request.json", request)
+        return CoclaError(
+            "job_timeout", "the worker did not finish within the time limit"
+            + ("; it was still working and was interrupted" if working else ""),
+            details={"job_id": request["job_id"], "worker_left_working": working},
+        )
+
     def _check_implement(self, request: dict, result: dict) -> dict:
         """Run herdr-cocla's own Git check once and attach it to the worker's result."""
         if "git_check" not in request:
@@ -302,8 +327,26 @@ class CoclaService:
             result["status"] = "failed"
         return result
 
+    def _continuable(self, job_id: str, cwd: str) -> dict:
+        """The Git check of a finished implement job in this worktree, to continue from."""
+        try:
+            prior = read_json(self._job_dir(job_id) / "request.json")
+        except CoclaError as exc:
+            raise CoclaError("continue_mismatch", f"unknown job to continue: {job_id}") from exc
+        check = prior.get("git_check") or {}
+        if prior.get("mode") != "implement" or Path(prior.get("working_directory", "")).resolve() != Path(cwd).resolve():
+            raise CoclaError("continue_mismatch", "the job to continue is not an implement job in this worktree")
+        if not check.get("ok") or not check.get("worktree_tree"):
+            raise CoclaError("continue_mismatch", "the job to continue has no passing Git check to continue from")
+        return check
+
     def _prompt(self, request: dict) -> str:
         result_path = request["result_path"]
+        if request.get("continue_from"):
+            request = {**request, "task": (
+                f"This continues job {request['continue_from']}: the worktree already holds that job's uncommitted"
+                f" changes. Build on them; do not start over.\n\n{request['task']}"
+            )}
         return f"""{self._attempt_header(request)}Mode: {request['mode']}
 {POLICIES[request.get('permission', 'read_only')].format(cwd=request['working_directory'])}
 
@@ -438,6 +481,7 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         callback_terminal: str | None = None,
         job_id: str | None = None,
         expected_cwd: Path | None = None,
+        continue_from: str | None = None,
     ) -> dict:
         if mode not in MODES:
             raise CoclaError("invalid_mode", f"mode must be one of: {', '.join(sorted(MODES))}")
@@ -451,6 +495,9 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
         session = self.session(session_name)
         if expected_cwd is not None and Path(session["cwd"]).resolve() != expected_cwd.resolve():
             raise CoclaError("session_cwd_mismatch", "registered session directory differs from the expected repository")
+        prior_check = self._continuable(continue_from, session["cwd"]) if continue_from else None
+        if prior_check is not None and mode != "implement":
+            raise CoclaError("continue_mismatch", "only an implement job can continue another")
         self._check_session_budget(session)
         terminal = session["terminal"]
         if callback_terminal:
@@ -489,6 +536,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             request["claude_instance"] = observation["instance"]
         if callback_terminal:
             request["callback_terminal"] = callback_terminal
+        if continue_from:
+            request["continue_from"] = continue_from
         atomic_json(job_dir / "request.json", request)
 
         with self._lock_for_submission(job_dir, request, wait_lock):
@@ -516,7 +565,7 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 )
             if mode == "implement":
                 # Before the job is marked running: a dirty or mid-operation worktree is a preflight error.
-                request["git_before"] = gitguard.snapshot(Path(session["cwd"]))
+                request["git_before"] = gitguard.snapshot(Path(session["cwd"]), prior_check)
                 if request.get("workspace_result_dir"):
                     # After the clean-worktree check; herdr-cocla moves the result out and removes it.
                     Path(request["workspace_result_dir"]).mkdir(mode=0o700)
@@ -533,6 +582,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 if exc.code == "hc_failed" and exc.details.get("hc_kind") in {"not_found", "finished", "invalid_params"}:
                     request.update(state="not_sent", error_code=exc.code, hc_kind=exc.details["hc_kind"])
                     atomic_json(job_dir / "request.json", request)
+                if exc.code == "hc_timeout" or "timeout" in str(exc.details.get("hc_kind", "")):
+                    raise self._timed_out(job_dir, request, terminal) from exc
                 raise
             request["submission_attempt"]["send_returned_at"] = utc_now()
             atomic_json(job_dir / "request.json", request)
@@ -544,6 +595,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 return {"ok": True, "job_id": job_id, "cancelled": True}
             if mode == "implement":
                 self._await_late_result(job_id, terminal, sent_at + timeout)
+                if time.monotonic() >= sent_at + timeout and not self._result_exists(job_id):
+                    raise self._timed_out(job_dir, request, terminal)
             try:
                 result = self._read_result(job_id)
             except CoclaError as first:
@@ -701,6 +754,46 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 recovered.append({"job_id": snapshot.get("job_id"), "state": snapshot.get("state"), "changed": False, "active": True})
         return {"ok": True, "jobs": recovered}
 
+    def live_sessions(self) -> list[str]:
+        """Registered sessions whose terminal still runs."""
+        live = []
+        for name, record in self._sessions().items():
+            try:
+                if self.hc.get(record["terminal"]).get("state") not in {None, "finished"}:
+                    live.append(name)
+            except CoclaError:
+                continue
+        return live
+
+    def forget_finished_sessions(self) -> list[str]:
+        """Drop registrations whose terminal has finished or is gone (hc says so; other errors keep them)."""
+        gone = []
+        for name, record in self._sessions().items():
+            try:
+                if self.hc.get(record["terminal"]).get("state") == "finished":
+                    gone.append(name)
+            except CoclaError as exc:
+                if exc.details.get("hc_kind") == "not_found":
+                    gone.append(name)
+        for name in gone:
+            self.forget_session(name)
+        return gone
+
+    def list_jobs(self, *, state: str | None = None, limit: int = 100) -> list[dict]:
+        jobs = []
+        for directory in self.jobs.iterdir():
+            try:
+                request = read_json(directory / "request.json")
+            except (CoclaError, OSError):
+                continue
+            if state and request.get("state") != state:
+                continue
+            jobs.append({key: request.get(key) for key in (
+                "job_id", "state", "mode", "session", "agent", "created_at", "completed_at", "error_code",
+            )} | {"working_directory": request.get("working_directory")})
+        jobs.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+        return jobs[:limit]
+
     def cleanup(self) -> dict:
         cutoff = datetime.now(timezone.utc) - timedelta(days=self.config.retention_days)
         removed = []
@@ -711,7 +804,7 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             if modified < cutoff:
                 shutil.rmtree(directory)
                 removed.append(directory.name)
-        return {"ok": True, "removed": removed}
+        return {"ok": True, "removed": removed, "sessions_forgotten": self.forget_finished_sessions()}
 
 
 ROUTING_ENV_NAMES = {

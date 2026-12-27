@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -16,6 +18,7 @@ from typing import Iterator
 
 from .config import state_dir
 from .errors import CoclaError
+from .failures import classify
 from .hc import HcClient, TERMINAL_RE
 from .service import NAME_RE
 from .observation import input_observed
@@ -314,19 +317,44 @@ class ReviewBroker:
             reason = exc.code if isinstance(exc, CoclaError) else type(exc).__name__
             print(f"Review notification failed: id={request_id} terminal={terminal} reason={reason}", file=sys.stderr)
 
+    def _stop_failure(self, job_id: str | None) -> str | None:
+        """Claude Code's StopFailure reason (rate_limit, ...) recorded during this job, if any."""
+        if not job_id:
+            return None
+        request = self._job_request(job_id)
+        instance = request.get("claude_instance")
+        if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
+            return None
+        path = state_dir() / "claude-observations" / instance / "StopFailure.json"
+        try:
+            created = datetime.fromisoformat(str(request.get("created_at")).replace("Z", "+00:00")).timestamp()
+            if path.stat().st_mtime < created:
+                return None
+            reason = read_json(path, max_bytes=4096, restrict_permissions=False).get("reason")
+        except (CoclaError, OSError, ValueError, RecursionError):
+            return None
+        return reason if isinstance(reason, str) else None
+
     def _fail(self, path: Path, request_id: str, error: CoclaError, *, job_id: str | None = None) -> None:
-        reply = {"id": request_id, **error.envelope()}
+        reply = {"id": request_id, **error.envelope(),
+                 "failure": classify(error.code, stop_failure=self._stop_failure(job_id))}
         if job_id:
             reply.update({"job_id": job_id, "recovery": ReviewBroker._recovery(job_id)})
         state = "interrupted_unknown" if error.code == "interrupted_unknown" else "failed"
         self._publish(path, request_id, reply, state)
 
     @staticmethod
-    def _task(path: Path) -> tuple[str, str]:
-        """The task and mode of a queued request: {id, task} for a review, or with mode."""
+    def _task(path: Path) -> tuple[str, str, str | None]:
+        """The task, mode and continued job of a queued request: {id, task[, mode][, continue_from]}."""
         request = read_json(path, max_bytes=1_000_000)
-        if set(request) not in ({"id", "task"}, {"id", "task", "mode"}):
-            raise CoclaError("invalid_request_fields", "request must contain id, task, and optionally mode")
+        if not {"id", "task"} <= set(request) <= {"id", "task", "mode", "continue_from"}:
+            raise CoclaError("invalid_request_fields", "request must contain id, task, and optionally mode and continue_from")
+        continue_from = request.get("continue_from")
+        if continue_from is not None and (
+            request.get("mode") != "implement" or not isinstance(continue_from, str)
+            or not re.fullmatch(r"[0-9a-f-]{36}", continue_from)
+        ):
+            raise CoclaError("invalid_request_fields", "continue_from must be a job ID, on an implement request")
         mode = request.get("mode", "review")
         if mode not in QUEUE_MODES:
             raise CoclaError("invalid_mode", f"mode must be one of: {', '.join(QUEUE_MODES)}")
@@ -335,7 +363,7 @@ class ReviewBroker:
         task = request["task"]
         if not isinstance(task, str) or not task.strip() or "\0" in task or len(task.encode("utf-8")) > 100_000:
             raise CoclaError("invalid_task", "task must be nonempty UTF-8 text of at most 100000 bytes, with no NUL")
-        return task, mode
+        return task, mode, continue_from
 
     def _scan_requests(self, *, stop: Path | None = None) -> None:
         arrivals = []
@@ -434,7 +462,7 @@ class ReviewBroker:
     def _review(self, request: Path, result: Path) -> bool | None:
         request_id = request.stem
         try:
-            task, mode = self._task(request)
+            task, mode, continue_from = self._task(request)
         except (CoclaError, OSError, RecursionError, ValueError) as exc:
             error = exc if isinstance(exc, CoclaError) else CoclaError("invalid_request", "request could not be read as UTF-8 JSON")
             self._fail(result, request_id, error)
@@ -446,26 +474,38 @@ class ReviewBroker:
         if identity is None:
             return False
         atomic_json(claim, {"job_id": job_id, "request_identity": identity})
+        if not request.exists():  # withdrawn by cancel while it was being claimed
+            self._publish(result, request_id, {
+                "id": request_id, **CoclaError("cancelled", "cancelled before it was sent").envelope(),
+                "failure": classify(result={"status": "cancelled"}),
+            }, "cancelled")
+            claim.unlink()
+            return
         try:
             reply = self._cli(
                 "delegate", "--session", self.session, "--mode", mode,
                 "--expect-cwd", str(self.repo), "--job-id", job_id, f"--task={task}",
+                *(["--continue-from", continue_from] if continue_from else []),
             )
             review = reply.get("result")
+            if reply.get("cancelled") is True and reply.get("job_id") == job_id:
+                review = {"status": "cancelled", "summary": "cancelled", "error": None}
             if reply.get("job_id") != job_id or not isinstance(review, dict):
                 raise CoclaError("no_review_result", "delegate did not return a validated review result")
         except CoclaError as exc:
             if exc.code in RETRYABLE_PREFLIGHT and self._not_sent_reason(job_id) == exc.code:
                 if self._defer(claim.name, job_id, exc.code, expected_identity=identity):
                     claim.unlink()
+                    # Never sent: drop its job directory so retries do not pile them up.
+                    shutil.rmtree(state_dir() / "jobs" / job_id, ignore_errors=True)
                     return False
             if self._job_request(job_id).get("state") == "running":
                 exc = CoclaError("interrupted_unknown", "worker delivery could not be confirmed", details={"cause": exc.code, **self._delivery_evidence(job_id)})
             self._fail(result, request_id, exc, job_id=job_id)
         else:
             completed = review.get("status") == "completed"
-            self._publish(result, request_id, {
-                "id": request_id, "ok": completed,
-                "job_id": job_id, "result": review,
-            }, "completed" if completed else "failed")
+            reply = {"id": request_id, "ok": completed, "job_id": job_id, "result": review}
+            if not completed:
+                reply["failure"] = classify(result=review, stop_failure=self._stop_failure(job_id))
+            self._publish(result, request_id, reply, "completed" if completed else "failed")
         claim.unlink()

@@ -20,6 +20,8 @@ class LaunchTests(unittest.TestCase):
         self.repo = Path(directory).resolve()
         self.workflow = ReviewWorkflow(self.repo, "opus", directory=self.repo / "queue")
         self.service = Mock()
+        self.service.live_sessions.return_value = []
+        self.service.config.max_live_workers = 8
         self.service.root = self.repo
         self.service.hc.labeled_terminals.return_value = []
         self.service.hc.observe_terminals.return_value = []
