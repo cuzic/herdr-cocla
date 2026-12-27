@@ -296,6 +296,8 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.cocla.calls, [])
         loop.run_once(self.repo)
         self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.write_queue([self.task(5)])
+        self.assertIn("the id must be a string", loop.check(self.repo)["problems"]["5"][0])
         self.write_queue([1, self.task("t1", depends_on="t0"), self.task("t2", state="merged", spec="gone.md")])
         report = loop.check(self.repo)
         self.assertIn("0", report["problems"])

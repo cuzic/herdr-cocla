@@ -74,6 +74,8 @@ def check(repo: Path) -> dict:
                 raise TypeError("a task must be an object")
             if not isinstance(task.get("depends_on", []), list):
                 raise TypeError("depends_on must be a list")
+            if not isinstance(task.get("id"), str):
+                raise TypeError("the id must be a string")
             if ids.count(task.get("id")) > 1:
                 found.append("the id is used by more than one task")
             found += [f"depends_on {dep!r} is not a task id" for dep in task.get("depends_on", []) if dep not in ids]
@@ -122,7 +124,7 @@ class Driver:
                 if key in state:
                     self.queue[key] = state[key]
             for task in self.queue.get("tasks", []):
-                if isinstance(task, dict) and task.get("id") in state["tasks"]:
+                if isinstance(task, dict) and isinstance(task.get("id"), str) and task["id"] in state["tasks"]:
                     for key in TASK_STATE_KEYS:
                         task.pop(key, None)
                     task.update(state["tasks"][task["id"]])
@@ -154,12 +156,12 @@ class Driver:
             current = self.read_state()
         except CoclaError:  # mid-edit: keep this pass's view, never lose a request ID
             current = None
-        if current is None:
+        fresh = current is None
+        if fresh:
             current = {"tasks": {}}
-            self.exclude_state()
         before = {t.get("id"): t for t in self.saved.get("tasks", []) if isinstance(t, dict)}
         for task in self.queue.get("tasks", []):
-            if isinstance(task, dict) and "id" in task and (task != before.get(task["id"])
+            if isinstance(task, dict) and isinstance(task.get("id"), str) and (task != before.get(task["id"])
                                                               or task["id"] not in current["tasks"]):
                 current["tasks"][task["id"]] = self.task_state(task)
         for key in QUEUE_STATE_KEYS:
@@ -172,6 +174,11 @@ class Driver:
         temp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temp.replace(self.state_path)
         self.saved = copy.deepcopy(self.queue)
+        if fresh:  # after the write: a git failure here must not lose a request ID
+            try:
+                self.exclude_state()
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def exclude_state(self) -> None:
         common = _run(["git", "rev-parse", "--git-common-dir"], self.repo).stdout.strip()

@@ -284,7 +284,8 @@ remove it. See [ADR-0013](docs/adr/0013-loop-driver.md).
 (`state`, `attempts`, `history`, `run`, `reason`, `pr` per task, and `consecutive_failed`,
 `halted`) goes to `.loop/state.json`, which it adds to `.git/info/exclude`, and which wins
 over the same fields in queue.json. A queue.json from 0.7.2 or earlier, with state in it, is
-moved over on the first pass. The driver reads queue.json from REPO's local checkout and never
+moved over on the first pass; then strip those fields from queue.json, or a lost
+state.json (`git clean -X` removes it) brings the old state back. The driver reads queue.json from REPO's local checkout and never
 pulls it: a queue change merged through a pull request takes effect once someone runs
 `git -C REPO pull --ff-only`, which no longer conflicts with the loop's progress.
 
