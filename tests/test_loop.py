@@ -1,0 +1,263 @@
+"""herdr-cocla loop: the queue driver (ADR-0013), against a real Git repo and a scripted herdr-cocla."""
+import json
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from herdr_cocla import gitguard, loop
+
+
+def git(cwd, *args):
+    return subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+class FakeCocla:
+    """Answers submit/wait/cancel/stop like the CLI; each wait pops the next scripted reply."""
+
+    def __init__(self, repo: Path):
+        self.repo = repo
+        self.calls = []
+        self.replies = []  # (exit code, reply, worktree edit) per wait
+        self.count = 0
+
+    def __call__(self, *args, env=None):
+        self.calls.append(args)
+        command = args[0]
+        if command == "submit":
+            self.count += 1
+            repo = Path(args[1])
+            if "--worktree" in args:
+                base = args[args.index("--base") + 1] if "--base" in args else None
+                repo = gitguard.ensure_worktree(self.repo, args[args.index("--worktree") + 1], base)
+            return 0, {"ok": True, "id": f"review-{self.count}", "repo": str(repo), "target": args[2]}
+        if command == "wait":
+            code, reply, edit = self.replies.pop(0)
+            if edit:
+                edit(Path(args[1]))
+            if reply.get("ok") and reply.get("commit") == "do":
+                git(args[1], "add", "-A")
+                git(args[1], "commit", "-q", "-m", "work")
+                reply = {**reply, "commit": {"sha": git(args[1], "rev-parse", "HEAD")}}
+            return code, {"id": args[3], **reply}
+        return 0, {"ok": True}
+
+    def commands(self, name):
+        return [call for call in self.calls if call[0] == name]
+
+
+class LoopTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.origin = root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "t1.md").write_text("# Add the thing\n\nDo it.\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "init")
+        git(self.repo, "remote", "add", "origin", str(self.origin))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        git(self.repo, "remote", "set-head", "origin", "main")
+        (self.repo / ".loop").mkdir()
+        self.write_queue([self.task("t1")])
+        self.cocla = FakeCocla(self.repo)
+        self.gh = []
+        self.home = root / "home"
+        (self.home / "handoffs").mkdir(parents=True)
+        for target, value in (("herdr_cocla.loop._cli", self.cocla), ("herdr_cocla.loop._run", self.run_cmd),
+                              ("pathlib.Path.home", lambda: self.home)):
+            self.enterContext(patch(target, value))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @staticmethod
+    def task(name, **extra):
+        return {"id": name, "spec": "docs/t1.md", "depends_on": [], "targets": ["muse", "codex", "sonnet"],
+                "verify": "true", "protect": ["tests/**"], "allowed_paths": [], "review": "codex",
+                "state": "todo", **extra}
+
+    def write_queue(self, tasks, **extra):
+        (self.repo / ".loop" / "queue.json").write_text(json.dumps({"max_parallel": 2, "tasks": tasks, **extra}))
+
+    def queue(self):
+        return json.loads((self.repo / ".loop" / "queue.json").read_text())
+
+    def run_cmd(self, argv, cwd):
+        if argv[0] == "gh":
+            self.gh.append(argv)
+            out = "https://example.invalid/pr/1\n" if argv[2] == "create" else "OPEN\n"
+            return subprocess.CompletedProcess(argv, 0, out, "")
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+
+    def test_a_task_goes_from_todo_to_an_open_pr_and_is_cleaned_up(self):
+        loop.run_once(self.repo)
+        submit = self.cocla.commands("submit")[0]
+        self.assertEqual(submit[1:3], (str(self.repo.resolve()), "muse"))
+        self.assertIn("--base", submit)
+        self.assertIn("Add the thing", submit[-1])
+        self.assertEqual(self.queue()["tasks"][0]["state"], "running")
+
+        self.cocla.replies.append((3, {"ok": False, "state": "running"}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "running")
+        wait = self.cocla.commands("wait")[0]
+        for flag in ("--protect", "--verify", "--keep-tests", "--commit-message"):
+            self.assertIn(flag, wait)
+
+        self.cocla.replies.append((0, {"ok": True, "job_id": "j1", "commit": "do"},
+                                   lambda wt: (wt / "thing.txt").write_text("x\n")))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "reviewing")
+        self.assertEqual(self.cocla.commands("submit")[-1][2], "codex")
+
+        self.cocla.replies.append((0, {"ok": True, "result": {"status": "completed", "summary": "fine", "findings": [
+            {"severity": "P2", "title": "nit"}]}}, None))
+        loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertEqual((task["state"], task["pr"]), ("pr_open", "https://example.invalid/pr/1"))
+        self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "loop-t1"), "work")
+        self.assertIn("--remove-worktree", self.cocla.commands("stop")[-1])
+        self.assertFalse(any("merge" in call for call in self.gh))
+
+    def test_failed_verify_goes_back_to_the_same_worker_on_its_changes(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "job_id": "j1", "result": {"git_check": {"ok": True}},
+                                       "verify": [{"command": "true", "exit_code": 1, "output": "boom"}],
+                                       "failure": {"cause": "verify", "retryable": True}}, None))
+        loop.run_once(self.repo)
+        again = self.cocla.commands("submit")[-1]
+        self.assertEqual(again[2], "muse")
+        self.assertEqual(again[again.index("--continue-from") + 1], "j1")
+        self.assertIn("boom", again[-1])
+
+    def test_rate_limit_falls_back_and_repeated_failures_move_on(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "rate_limit", "retryable": True}}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.cocla.commands("submit")[-1][2], "codex")
+        for _ in range(3):
+            self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "timeout", "retryable": True}}, None))
+            loop.run_once(self.repo)
+        self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "codex", "codex", "codex", "sonnet"])
+
+    def test_needs_input_blocks_on_the_owner(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "result": {"questions": ["Which API?"]},
+                                       "failure": {"cause": "needs_input", "retryable": False}}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.assertIn("Which API?", (self.repo / ".loop" / "owner-inbox.md").read_text())
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
+
+    def test_eight_attempts_then_failed(self):
+        loop.run_once(self.repo)
+        for _ in range(12):
+            self.cocla.replies.append((1, {"ok": False, "job_id": "j", "result": {"git_check": {"ok": True}},
+                                           "policy_violations": ["protected file changed: tests/a"],
+                                           "failure": {"cause": "policy", "retryable": True}}, None))
+            loop.run_once(self.repo)
+            if self.queue()["tasks"][0]["state"] == "failed":
+                break
+        self.assertEqual(self.queue()["tasks"][0]["state"], "failed")
+        self.assertEqual(len(self.cocla.commands("submit")), loop.MAX_ATTEMPTS)
+
+    def test_stop_files_invalid_patterns_dependencies_and_hourly_limit(self):
+        (self.home / "handoffs" / "STOP").touch()
+        self.assertEqual(loop.run_once(self.repo)["stopped"], f"{self.home / 'handoffs' / 'STOP'} exists")
+        (self.home / "handoffs" / "STOP").unlink()
+        self.write_queue([self.task("t1", protect=["existing files under tests/** (new files allowed)"]),
+                          self.task("t2", depends_on=["t1"])])
+        loop.run_once(self.repo)
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "todo"])
+        self.assertEqual(self.cocla.calls, [])
+        self.write_queue([self.task("t1"), self.task("t2")], max_per_hour=1)
+        self.assertEqual(loop.run_once(self.repo)["stopped"], "hourly submission limit")
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["running", "todo"])
+
+    def test_five_failed_tasks_in_a_row_halt_the_loop(self):
+        self.write_queue([self.task(f"t{i}", spec="missing.md") for i in range(6)], max_parallel=9)
+        with patch.object(loop.Driver, "notify") as notify:
+            loop.run_once(self.repo)  # a missing spec blocks rather than fails
+        self.assertEqual({t["state"] for t in self.queue()["tasks"]}, {"blocked_owner"})
+        waiting = {"target": 0, "request": "review-x", "kind": "implement", "wait_repo": str(self.repo),
+                   "wait_target": "muse", "targets_used": [], "worktree": str(self.repo), "continue_job": None}
+        self.write_queue([self.task(f"t{i}", state="running", attempts=1, history=[{"target": "muse"}], run=waiting)
+                          for i in range(5)] + [self.task("t5")], max_parallel=9)
+        self.cocla.replies += [(1, {"ok": False, "failure": {"cause": "worktree", "retryable": False}}, None)] * 5
+        with patch.object(loop.Driver, "notify") as notify:
+            result = loop.run_once(self.repo)
+        states = [t["state"] for t in self.queue()["tasks"]]
+        self.assertEqual(states, ["failed"] * 5 + ["todo"])
+        self.assertIn("halted", self.queue())
+        self.assertTrue(any("halted" in call.args[0] for call in notify.call_args_list))
+        self.assertTrue(result["stopped"])
+
+    def test_env_expands_for_verify(self):
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        driver.queue["env"] = {"PATH": "$HOME/.cargo/bin:${PATH}"}
+        with patch.dict("os.environ", {"HOME": "/h", "PATH": "/usr/bin"}):
+            self.assertEqual(driver.env({})["PATH"], "/h/.cargo/bin:/usr/bin")
+
+
+    def test_a_retry_put_off_by_stop_is_submitted_later_to_the_same_target(self):
+        loop.run_once(self.repo)
+        (self.repo / ".loop" / "STOP").touch()
+        self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "rate_limit", "retryable": True}}, None))
+        loop.run_once(self.repo)
+        loop.run_once(self.repo)
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
+        (self.repo / ".loop" / "STOP").unlink()
+        loop.run_once(self.repo)
+        self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "codex"])
+
+
+    def test_review_fixes(self):
+        # A non-worktree folder at the worktree path is never reset (it would reset the checkout).
+        loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertEqual(task["run"]["branch"], "loop-t1")
+        # broker died and the request could not be withdrawn: the owner decides.
+        self.cocla.replies.append((4, {"ok": False, "state": "broker_dead", "job_id": "j1"}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
+
+    def test_owner_edits_during_a_pass_survive(self):
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        on_disk = self.queue()
+        on_disk["tasks"].append(self.task("t9"))
+        (self.repo / ".loop" / "queue.json").write_text(json.dumps(on_disk))
+        driver.queue["tasks"][0]["state"] = "blocked_owner"
+        driver.save()
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "todo"])
+
+    def test_a_reserved_or_existing_branch_is_refused(self):
+        git(self.repo, "branch", "loop-t1")
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "blocked_owner")
+        self.assertEqual(self.cocla.calls, [])
+
+
+    def test_a_task_without_an_id_or_a_half_written_queue_does_not_abort(self):
+        self.write_queue([{"state": "todo", "spec": "docs/t1.md"}, self.task("t2")])
+        result = loop.run_once(self.repo)
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "running"])
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        (self.repo / ".loop" / "queue.json").write_text('{"tasks": [')
+        driver.queue["tasks"][1]["run"]["request"] = "review-kept"
+        driver.save()
+        self.assertEqual(self.queue()["tasks"][1]["run"]["request"], "review-kept")
+        self.assertTrue(result["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

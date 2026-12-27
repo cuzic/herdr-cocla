@@ -249,6 +249,36 @@ See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-j
 [ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md) [ADR-0010](docs/adr/0010-stopping-and-dead-brokers.md) and
 [ADR-0012](docs/adr/0012-unattended-loop-support.md).
 
+## Unattended task loop
+
+`herdr-cocla loop REPO --once` makes one pass over `REPO/.loop/queue.json` and exits; run it
+from a systemd user timer every 5 minutes (`docs/systemd/`). Each task is implemented in its
+own worktree (branch `loop-<id>`) by its first target, checked by the driver itself (`verify`, `protect`,
+`allowed_paths`, fewer Rust `#[test]` functions), committed, reviewed read-only by `review`,
+pushed and opened as a pull request. The driver never merges.
+
+```json
+{
+  "max_parallel": 3,
+  "env": {"PATH": "$HOME/.cargo/bin:$PATH"},
+  "tasks": [{
+    "id": "m1u4", "spec": "docs/tasks/m1u4.md", "depends_on": ["m1u3"],
+    "targets": ["muse", "codex", "sonnet"], "review": "codex",
+    "verify": "cargo test -p ooxml-pptx", "protect": ["crates/*/tests/**"],
+    "allowed_paths": ["crates/ooxml-pptx/**"], "state": "todo"
+  }]
+}
+```
+
+A failed verify or a protect violation goes back to the same worker on its changes; a rate
+limit, trust prompt or sandbox block moves to the next target, as does the same failure three
+times; eight attempts, or every target used, make the task `failed`. `needs_input` makes it
+`blocked_owner`. Both are written to `.loop/owner-inbox.md` and sent to `$HERDR_LOOP_NOTIFY`
+(a command; the message is its last argument). Set the task back to `todo` to retry it.
+`.loop/STOP` or `~/handoffs/STOP` stops new submissions, at most 12 go out an hour
+(`max_per_hour`), and five failed tasks in a row set `halted` in the queue until you remove
+it. See [ADR-0013](docs/adr/0013-loop-driver.md).
+
 ## Quick start
 
 ```sh

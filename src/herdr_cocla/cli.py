@@ -135,6 +135,9 @@ def _parser() -> argparse.ArgumentParser:
     jobs = json_option(sub.add_parser("jobs", help="list jobs, newest first"))
     jobs.add_argument("--state", help="only jobs in this state (running, finished, not_sent, ...)")
     jobs.add_argument("--limit", type=int, default=100)
+    loop = sub.add_parser("loop", help="one pass over REPO/.loop/queue.json: start, check and finish tasks (ADR-0013)")
+    loop.add_argument("repo", type=Path)
+    loop.add_argument("--once", action="store_true", required=True, help="run one pass and exit (the only mode)")
     stop = sub.add_parser("stop", help="stop a queue's broker and worker, and forget its session")
     stop.add_argument("repo")
     stop.add_argument("model", choices=TARGETS, metavar="TARGET")
@@ -399,6 +402,11 @@ def main(argv: list[str] | None = None) -> int:
                 result = ReviewWorkflow(Path(args.repo), args.model, require_repo=False).cancel(service, args.request_id)
                 _print(result, True)
                 return 0 if result.get("ok", True) else 1
+            if args.command == "loop":
+                from .loop import run_once
+
+                _print(run_once(args.repo), True)
+                return 0
             if args.command == "jobs":
                 _print({"ok": True, "jobs": service.list_jobs(state=args.state, limit=args.limit)}, True)
                 return 0
