@@ -1,0 +1,106 @@
+# ADR-0013 ループのドライバ（herdr-cocla loop）
+
+- Status: Accepted
+- Date: 2026-12-27
+- Decision owners: herdr-cocla maintainers
+
+## Context
+
+自律ループを LLM の会話の外で回したい。仕様は `~/handoffs/autoloop-spec-20261227.md`（オーナー依頼の叩き台）にある。
+
+- LLM の仕事は、実装・レビュー・判断だけにする。
+- 合否と停止は、スクリプトが決める。
+
+## Decision
+
+`herdr-cocla loop REPO --once` は、`REPO/.loop/queue.json` を 1 周だけ処理して終わる。
+
+- systemd user timer で 5 分ごとに起動する。例は `docs/systemd/` にある。
+- 常駐はしない。状態は queue.json と git に持つ。
+- `.loop/.lock` の flock で、2 周が重ならないようにする。
+- ドライバは herdr-cocla の client として、CLI の `submit` / `wait` / `cancel` / `stop` を子プロセスで呼ぶ。broker 側には手を入れない。
+
+1 周でやること:
+
+- 動いているタスクの結果を `wait --timeout 0` で見て、次へ進める。
+- `pr_open` のタスクは、`gh pr view` で状態を見る。
+  - MERGED なら merged にする。
+  - CLOSED なら blocked_owner にする。
+- 空きがあれば todo のタスクに着手する。条件は次のとおり。
+  - depends_on がすべて merged であること。
+  - 実行中のタスクが `max_parallel` 未満であること。
+
+1 タスクの流れ:
+
+1. 着手するときに、次を確かめる。満たさなければ blocked_owner にする。
+   - protect / allowed_paths がパスのパターンであること。文章は不可。
+   - id が worktree 名として使えること。
+   - targets と review が指定されていること。
+   - spec が存在すること。
+2. `git fetch` してから、`submit --mode implement --worktree ID --base origin/<既定ブランチ> --no-wait` で targets の先頭に依頼する。
+   - spec の本文（60 KB まで）をプロンプトに入れる。
+3. `wait` には次を付ける。
+   - `--protect`
+   - `--allowed-paths`
+   - `--keep-tests`
+   - `--verify <task.verify>`
+   - `--commit-message`
+
+   これらの後処理は `wait` を呼んだドライバのプロセスの中で走る。だから verify はドライバ自身が worktree で実行する。worker の自己申告は使わない。
+4. verify が通ると、その場で commit する。続けて review target に、読み取り専用のレビュー（`git diff origin/<base>...HEAD`）を依頼する。
+   - 指摘には severity（P0〜P3）を付けるよう頼む。
+   - P0 / P1 があれば、指摘を添えて同じ AI に新しい implement を送る。commit 済みなので worktree はきれいで、`--continue-from` は要らない。
+5. レビューが通ったら、ブランチを `git push -u origin HEAD:refs/heads/ID` し、`gh pr create` で PR を作る。**マージはしない。**
+   - その後、使った worker を `stop` する。最後の一つには `--remove-worktree` を付ける。
+
+失敗の扱い（ADR-0012 の `failure.cause` を使う）:
+
+- verify / policy（protect 違反など）:
+  - 同じ AI に、失敗の出力または違反の一覧を添えて差し戻す。
+  - Git の検査を通っていれば `--continue-from` で、変更を残したまま続けさせる。
+- rate_limit / trust_prompt / sandbox → targets の次の AI に回す。
+- その他の retryable → 同じ AI でやり直す。
+  - その前に、worktree を `git reset --hard` と `git clean -fd` で戻す。この worktree はループ専用。
+- 同じ AI で同じ cause が 3 回続いたら、次の AI に回す。
+- targets を使い切るか、implement が 8 回になったら failed にする。
+- needs_input は blocked_owner にし、worker の質問を owner-inbox に書く。
+- retryable でない失敗は failed にする。
+- failed と blocked_owner のタスクは、次のように扱う。
+  - worker は止める。
+  - worktree は調べられるように残す。
+  - `.loop/owner-inbox.md` に追記する。
+  - `HERDR_LOOP_NOTIFY` を通知する。
+- 再開するときは、オーナーが state を todo に戻す。
+
+停止条件:
+
+- `.loop/STOP` または `~/handoffs/STOP` があれば、新しい投入をしない。結果の回収と PR の確認は続ける。
+- 1 時間あたりの投入数を上限（`max_per_hour`、既定 12）までにする。implement とレビューの両方を数える。
+- 連続して 5 タスクが failed になったら、queue.json に `halted` を書いて止め、通知する。オーナーがこのキーを消すと再開する。
+
+## 仕様との違い・補ったところ
+
+- 仕様の「wait --json を待つ」は、常駐しない `--once` とは両立しない。そこで毎周 `wait --timeout 0` で状態を見る。待っている依頼の ID などは、queue.json の `run` に持つ。
+- 仕様の状態 verified / reviewed は、同じ周のうちに次へ進むので保存しない。保存する状態は次のとおり。
+  - todo
+  - running（implement の結果待ち）
+  - reviewing
+  - pr_open
+  - merged
+  - blocked_owner
+  - failed
+- 通知のうち hc label はやめた。systemd から動くドライバには自分の端末がない。通知は `HERDR_LOOP_NOTIFY`（コマンドの最後の引数にメッセージ）と owner-inbox で行う。
+- queue.json はドライバが書き換えるが、commit はしない。commit するかはオーナーが決める。worktree は origin のブランチから作るので、作業中のチェックアウトが汚れていても構わない。
+- verify の PATH: timer の PATH は細い。次の二つで対応する。
+  - queue.json（全体）とタスクに `env` を書ける。`$VAR` と `${VAR}` を展開する。例: `{"PATH": "$HOME/.cargo/bin:$PATH"}`。
+  - 例の unit は、ログインシェル（`bash -lc`）で起動する。
+- Rust のテストはソースの中（`#[cfg(test)]`）にあるので、パスの protect では守れない。そこでドライバは常に `--keep-tests` を付け、変更した `.rs` で `#[test]` の数が減ったら policy 違反にする。
+
+  関数の中身の書き換えは見ない。これはレビューに任せる（ADR-0012 の限界と同じ）。
+- protect の意味（オーナー側の解釈）: 既存の追跡ファイルを変更・削除したら違反で、新規ファイルは可。ADR-0012 の `--protect` がこの意味なので、文章で書く必要はない。`crates/*/tests/**` のように書けばよい。
+
+## Consequences
+
+- 1 周は短いが、verify は 1 周の中で最後まで走る。長い verify があっても、systemd が前の周の終了まで次を起動しないので、重ならない。
+- 結果の回収は最大 5 分遅れる。
+- ドライバはマージしない。

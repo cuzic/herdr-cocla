@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""A fake hc for the integration test: terminals in $FAKE_HC_STATE; workers answer each turn at once.
+
+A worker turn writes the result file the prompt names; an implement turn also writes feature.txt.
+A background command without --name (the broker) really runs.
+"""
+import json, os, re, signal, subprocess, sys
+from pathlib import Path
+
+STATE = Path(os.environ["FAKE_HC_STATE"])
+state = json.loads(STATE.read_text()) if STATE.exists() else {"terminals": {}}
+args = sys.argv[1:]
+
+
+def save():
+    STATE.write_text(json.dumps(state))
+
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def terminal(address):
+    item = state["terminals"].get(address)
+    if item is None:
+        print(json.dumps({"error": {"message": "no such terminal", "kind": "not_found"}}), file=sys.stderr)
+        sys.exit(1)
+    if item.get("pid"):
+        try:
+            os.kill(item["pid"], 0)
+        except ProcessLookupError:
+            item["state"] = "finished"
+    return item
+
+
+def done(value):
+    save()
+    print(json.dumps(value))
+    sys.exit(0)
+
+
+command = args[0]
+if command == "--version" or command == "version":
+    done({"version": "0.0.0-fake"})
+if command == "server":
+    done({"pid": 1, "core": {"id": "core"}, "holder": {"pid": 2, "instance": "holder"}})
+if command == "run":
+    address = f"t{len(state['terminals']) + 1}"
+    argv = args[args.index("--") + 1:] if "--" in args else args[-1:]
+    item = {"address": address, "name": option("--name"), "cwd": option("--cwd"), "label": option("--label"),
+            "state": "live", "status": {"app": "codex", "state": "done"}}
+    if option("--name") is None:
+        log = open(STATE.with_name(f"{address}.log"), "w")
+        item["pid"] = subprocess.Popen(argv, cwd=option("--cwd"), stdout=log, stderr=log, start_new_session=True).pid
+    state["terminals"][address] = item
+    done({"address": address})
+if command == "get":
+    done(terminal(args[-1]))
+if command == "ls":
+    label = option("--label")
+    done({"terminals": [terminal(a) for a, t in list(state["terminals"].items()) if t.get("label") == label]})
+if command in {"label", "interrupt"}:
+    done({"outcome": "stopped"})
+if command == "kill":
+    item = terminal(args[-1])
+    if item.get("pid"):
+        try:
+            os.killpg(item["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    item["state"] = "finished"
+    done({})
+if command == "send" and "--wait" in args:
+    item, prompt = terminal(args[-2]), args[-1]
+    job = re.search(r"Job ID: ([0-9a-f-]{36})", prompt).group(1)
+    result = Path(re.search(r"result to:\n(\S+)", prompt).group(1))
+    if "Mode: implement" in prompt:
+        Path(item["cwd"], "feature.txt").write_text("done\n")
+    result.parent.mkdir(parents=True, exist_ok=True)
+    temp = result.with_name("tmp-result")
+    temp.write_text(json.dumps({
+        "protocol_version": 1, "job_id": job, "status": "completed", "completed_at": "2026-12-27T00:00:00Z",
+        "summary": "fake worker", "findings": [], "questions": [], "files_changed": [], "verification": [],
+        "error": None}))
+    temp.replace(result)
+    done({"started": True, "wait": {"turn": 1}})
+if command == "send":
+    done({})
+print(json.dumps({"error": {"message": f"fake hc: unsupported {args}"}}), file=sys.stderr)
+sys.exit(2)
