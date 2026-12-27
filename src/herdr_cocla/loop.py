@@ -503,8 +503,9 @@ class Driver:
             questions = (reply.get("result") or {}).get("questions") or []
             return self.stop_task(task, "blocked_owner", "the worker needs input:\n"
                                   + "\n".join(f"- {q}" for q in questions))
-        if cause in NOT_DELIVERED_CAUSES:
+        if cause in NOT_DELIVERED_CAUSES and not reply.get("result"):  # a worker's own result was delivered
             task["attempts"] -= 1
+            task["history"][-1]["undelivered"] = True
             run["not_delivered"] = run.get("not_delivered", 0) + 1
             if run["not_delivered"] >= NOT_DELIVERED_LIMIT:
                 return self.stop_task(task, "blocked_owner", f"the workers took no task {NOT_DELIVERED_LIMIT} times"
@@ -535,6 +536,9 @@ class Driver:
         if not same_target or self.same_failures(task) >= SAME_FAILURE_LIMIT:
             run["target"] += 1
             if run["target"] >= len(task["targets"]):
+                if task["history"][-1].get("undelivered"):
+                    return self.stop_task(task, "blocked_owner", "no target took the task; check the workers"
+                                          " before setting the task to todo")
                 return self.stop_task(task, "failed", "every target failed")
         self.later_or_now(task, "implement")
 

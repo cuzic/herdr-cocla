@@ -589,9 +589,11 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 self.hc.send_wait(terminal, self._prompt(request), timeout)
             except CoclaError as exc:
                 kind = exc.details.get("hc_kind")
-                if exc.code == "hc_failed" and kind in {"not_found", "finished", "invalid_params", "unavailable"}:
-                    # unavailable: hc typed nothing, e.g. a worker still starting up (a startup dialog on screen).
-                    code = "not_ready" if kind == "unavailable" else exc.code
+                # unavailable is also "the core is restarting", which may come after typing: only hc's
+                # explicit "nothing was typed" (a worker still starting, e.g. under a startup dialog) counts.
+                untyped = kind == "unavailable" and str(exc.details.get("hc_hint", "")).startswith("nothing was typed")
+                if exc.code == "hc_failed" and (kind in {"not_found", "finished", "invalid_params"} or untyped):
+                    code = "not_ready" if untyped else exc.code
                     request.update(state="not_sent", error_code=code, hc_kind=kind)
                     atomic_json(job_dir / "request.json", request)
                     if request.get("workspace_result_dir"):

@@ -268,6 +268,25 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(task["state"], "blocked_owner")
         self.assertIn("took no task", task["reason"])
 
+    def test_no_target_taking_the_task_goes_to_the_owner_not_failed(self):
+        self.write_queue([self.task("t1", targets=["muse", "codex"])])
+        loop.run_once(self.repo)
+        for _ in range(6):
+            self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "busy", "retryable": True},
+                                           "error": {"code": "not_ready", "message": "took no input"}}, None))
+            loop.run_once(self.repo)
+            if self.queue()["tasks"][0]["state"] != "running":
+                break
+        task = self.queue()["tasks"][0]
+        self.assertEqual((task["state"], task["attempts"]), ("blocked_owner", 0))
+
+    def test_a_late_worker_result_is_an_attempt_even_if_it_reads_busy(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "result": {"status": "failed", "error": {"code": "session_busy"}},
+                                       "failure": {"cause": "busy", "retryable": True}}, None))
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["attempts"], 2)
+
     def test_needs_input_blocks_on_the_owner(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "result": {"questions": ["Which API?"]},
