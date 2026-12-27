@@ -80,7 +80,12 @@ class Driver:
     # ---- queue file ------------------------------------------------------------------
     def save(self) -> None:
         """Write what this pass changed into the file as it is now, keeping the owner's edits meanwhile."""
-        current = json.loads(self.queue_path.read_text(encoding="utf-8"))
+        try:
+            current = json.loads(self.queue_path.read_text(encoding="utf-8"))
+            if not isinstance(current.get("tasks"), list):
+                raise ValueError("no tasks list")
+        except (OSError, ValueError, AttributeError):  # mid-edit: keep this pass's view, never lose a request ID
+            current = copy.deepcopy(self.queue)
         before = {t.get("id"): t for t in self.saved.get("tasks", [])}
         mine = {t.get("id"): t for t in self.queue.get("tasks", []) if t != before.get(t.get("id"))}
         current["tasks"] = [mine.get(t.get("id"), t) for t in current.get("tasks", [])]
@@ -93,7 +98,7 @@ class Driver:
         self.saved = copy.deepcopy(self.queue)
 
     def note(self, task: dict, message: str) -> None:
-        self.actions.append(f"{task['id']}: {message}")
+        self.actions.append(f"{task.get('id', '?')}: {message}")
 
     def env(self, task: dict) -> dict:
         """The environment for verify: queue env, then task env; $VARS expand (a timer's PATH is thin)."""
@@ -142,7 +147,7 @@ class Driver:
         return self.queue.get("halted")
 
     def ready(self, task: dict) -> bool:
-        states = {t["id"]: t.get("state") for t in self.queue["tasks"]}
+        states = {t.get("id"): t.get("state") for t in self.queue["tasks"]}
         return all(states.get(dep) == "merged" for dep in task.get("depends_on", []))
 
     def submissions_last_hour(self) -> int:
@@ -423,9 +428,9 @@ class Driver:
                 self.notify(f"herdr-cocla loop halted in {self.repo}: {self.queue['halted']}")
         if state in {"failed", "blocked_owner"}:
             with (self.repo / ".loop" / "owner-inbox.md").open("a", encoding="utf-8") as inbox:
-                inbox.write(f"\n## {_now()} {task['id']}: {state}\n\n{reason}\n")
+                inbox.write(f"\n## {_now()} {task.get('id', '?')}: {state}\n\n{reason}\n")
         if state in {"failed", "blocked_owner", "pr_open"}:
-            self.notify(f"herdr-cocla loop {self.repo.name} {task['id']}: {state}: {reason.splitlines()[0]}")
+            self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {state}: {reason.splitlines()[0]}")
 
     def notify(self, message: str) -> None:
         command = os.environ.get("HERDR_LOOP_NOTIFY")

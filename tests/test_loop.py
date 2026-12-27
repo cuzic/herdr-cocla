@@ -247,5 +247,17 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.cocla.calls, [])
 
 
+    def test_a_task_without_an_id_or_a_half_written_queue_does_not_abort(self):
+        self.write_queue([{"state": "todo", "spec": "docs/t1.md"}, self.task("t2")])
+        result = loop.run_once(self.repo)
+        self.assertEqual([t["state"] for t in self.queue()["tasks"]], ["blocked_owner", "running"])
+        driver = loop.Driver(self.repo, self.repo / ".loop" / "queue.json")
+        (self.repo / ".loop" / "queue.json").write_text('{"tasks": [')
+        driver.queue["tasks"][1]["run"]["request"] = "review-kept"
+        driver.save()
+        self.assertEqual(self.queue()["tasks"][1]["run"]["request"], "review-kept")
+        self.assertTrue(result["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
