@@ -116,7 +116,7 @@ class HcClient:
 
     def read(self, terminal: str) -> dict:
         """The terminal's screen: {"text": ...}."""
-        return self._run(["read", "--json", terminal])
+        return self._run(["read", "--json", terminal], timeout=10)
 
     @staticmethod
     def observe_terminals(*, timeout: float = 2) -> list[dict]:

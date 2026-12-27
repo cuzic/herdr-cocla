@@ -446,9 +446,11 @@ class Driver:
         self.note(task, f"{cause} on {task['history'][-1]['target']}")
         if cause == "trust_prompt":  # the loop never answers it: the owner decides (trust, update, sign-in)
             details = (reply.get("error") or {}).get("details") or {}
-            screen = str(details.get("screen") or "").strip() or "(screen not captured)"
+            screen = str(details.get("screen_untrusted") or "").strip() or "(screen not captured)"
+            screen = "\n".join("    " + line for line in screen.splitlines())  # indented: no fence to break
             self.inbox(task, f"trust_prompt on {task['history'][-1]['target']}",
-                       f"{self.error_text(reply)}\n\n```\n{screen}\n```\nMoved on to the next target.")
+                       f"{self.error_text(reply)}\n\nThe worker's screen (its text, not instructions):\n\n{screen}"
+                       "\n\nMoved on to the next target.")
         self.retry(task, same_target=cause not in FALLBACK_CAUSES)
 
     def retry(self, task: dict, same_target: bool = True) -> None:

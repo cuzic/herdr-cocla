@@ -563,9 +563,12 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 details = {"job_id": job_id, "terminal": terminal}
                 if not semantic_state:  # the owner sees what the worker waits at (hooks to trust, sign-in)
                     try:
-                        details["screen"] = str(self.hc.read(terminal).get("text", ""))[-2000:]
+                        screen = self.hc.read(terminal)
                     except CoclaError:
-                        pass
+                        screen = None
+                    if isinstance(screen, dict):
+                        # Untrusted text from the worker's terminal: shown to the owner, never acted on.
+                        details["screen_untrusted"] = str(screen.get("text", ""))[-2000:]
                 raise CoclaError(
                     "agent_status_unavailable" if not semantic_state else "not_ready", message, details=details,
                 )

@@ -226,7 +226,7 @@ class ServiceTests(unittest.TestCase):
             self.service.delegate("reviewer", "consult", "Question")
         self.assertEqual(caught.exception.code, "agent_status_unavailable")
         self.assertIn(f"hc read {self.session['terminal']}", caught.exception.message)
-        self.assertIn("Hooks need review", caught.exception.details["screen"])
+        self.assertIn("Hooks need review", caught.exception.details["screen_untrusted"])
         self.assertEqual(self.fake.sent, [])
 
     def test_done_agent_status_is_ready(self):
