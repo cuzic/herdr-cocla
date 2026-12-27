@@ -156,6 +156,18 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output.getvalue()), {"id": "review-0", "ok": False, "verify": []})
 
+    def test_submit_without_waiting_prints_how_to_collect(self):
+        workflow = ReviewWorkflow(self.repo, "codex", directory=self.repo / "queue")
+        workflow.broker.inbox.mkdir(parents=True)
+        workflow.broker.results.mkdir(parents=True)
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(workflow, "_wait") as waited:
+            self.assertEqual(workflow.submit("Review it", wait=False), 0)
+        waited.assert_not_called()
+        reply = json.loads(output.getvalue())
+        self.assertTrue((workflow.broker.inbox / f"{reply['id']}.json").exists())
+        self.assertEqual(reply["wait"], ["herdr-cocla", "wait", str(self.repo.resolve()), "codex", reply["id"]])
+
     def test_submit_without_factory_keeps_requiring_a_queue(self):
         workflow = ReviewWorkflow(self.repo, "muse", directory=self.repo / "queue")
         with patch.dict(os.environ, {"HERDR_REVIEW_WAIT_SECONDS": "0"}), self.assertRaises(CoclaError) as raised:

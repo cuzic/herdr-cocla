@@ -24,6 +24,9 @@ class CliTests(unittest.TestCase):
             (["--push"], "invalid_post_steps"),
             (["--mode", "review", "--verify", "true"], "invalid_post_steps"),
             (["--mode", "implement", "--commit-message", " "], "invalid_commit_message"),
+            (["--no-wait", "--mode", "implement", "--verify", "true"], "invalid_post_steps"),
+            (["--worktree", "x"], "invalid_worktree"),
+            (["--mode", "implement", "--base", "main"], "invalid_worktree"),
         ):
             with self.subTest(args=args), patch("herdr_cocla.review.ReviewWorkflow") as workflow:
                 errors = io.StringIO()

@@ -98,8 +98,10 @@ Notes:
 - As a client, Muse Code runs `herdr-cocla submit` in its sandbox, which cannot write
   the review queue under `~/herdr-cocla-reviews`. Muse asks for approval to retry
   outside the sandbox. Choose **Always allow outside the sandbox in this workspace (p)**
-  once per repository. Muse stores the choice in `~/.config/muse/approval-policy.json`.
-  herdr-cocla never writes this approval itself.
+  once per repository. Muse stores the choice in `~/.config/muse/approval-policy.json`
+  (saved command-prefix rules go in its `sandbox_escalation_prefixes`). herdr-cocla never
+  writes this approval itself. Workers in `--worktree` worktrees do not add approvals:
+  the client keeps running in its own workspace.
 - First start of a worker in a repository may show an update or workspace trust
   dialog (Muse Code workers skip the trust dialog: they start with
   `--trust-workspace`, which trusts the directory for that run without saving it).
@@ -186,7 +188,39 @@ after the job succeeded and passed the Git check:
 - If `submit` stops waiting (exit 3), pass the same options to `wait`.
 - Send one job at a time per worktree when using these steps.
 
-See [ADR-0007](docs/adr/0007-implement-mode.md) and [ADR-0008](docs/adr/0008-post-job-verify-commit-push.md).
+### Several workers at once
+
+A client such as Muse Code can lead: send independent parts to several workers without
+waiting, then collect each result.
+
+```sh
+herdr-cocla submit --no-wait --mode implement --worktree part-a "$PWD" codex 'Implement A ...'
+herdr-cocla submit --no-wait --mode implement --worktree part-b "$PWD" opus  'Implement B ...'
+herdr-cocla submit --no-wait "$PWD" claude 'Review the design in docs/x.md. Do not edit files.'
+# each prints {id, repo, target, wait}; run the wait argv to collect (exit 3: still pending)
+herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo test' \
+  --commit-message-file a.txt
+```
+
+- `--no-wait` publishes the request (starting the worker and broker if needed), prints
+  `{id, repo, target, wait}` and exits. Post-job steps go on `wait`, not on
+  `submit --no-wait`.
+- `--worktree NAME` (implement only) creates or reuses `REPO/.worktrees/<repo>-NAME` on
+  branch NAME, from REPO's HEAD or `--base REF`. NAME takes lowercase letters, digits, `_`
+  and `-`, short enough that the session name `<repo>-NAME-<target>` fits 32 characters. An existing branch NAME is checked out
+  instead. `/.worktrees/` is added to the repository's `.git/info/exclude`. Each worktree
+  gets its own worker session and queue (`<repo>-NAME-<target>`), so the parts run in
+  parallel. One worktree takes one job at a time.
+- The worktrees are nested in the checkout on purpose: Claude Code trusts the children of
+  a trusted folder, and Codex resolves a worktree's trust to the repository root, so a
+  trusted checkout needs no new trust prompt (Muse workers start with `--trust-workspace`).
+  Tools that search parent directories (a Cargo workspace member without its own
+  `[workspace]`, for example) may see the outer checkout.
+- Remove finished worktrees with `git worktree remove` and stop their workers with
+  `hc kill TERMINAL` (`herdr-cocla status` lists them).
+
+See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-job-verify-commit-push.md)
+and [ADR-0009](docs/adr/0009-parallel-clients-and-worktrees.md).
 
 ## Quick start
 

@@ -108,6 +108,11 @@ def _parser() -> argparse.ArgumentParser:
         help="implement: the worker may edit files in the repo worktree and run builds and tests, never Git;"
         " needs implement_enabled = true",
     )
+    submit.add_argument("--no-wait", action="store_true",
+                        help="print the request ID and exit; collect the result later with wait")
+    submit.add_argument("--worktree", metavar="NAME",
+                        help="implement in REPO/.worktrees/<repo>-NAME on branch NAME, created if missing")
+    submit.add_argument("--base", metavar="REF", help="start a new --worktree branch at REF (default: REPO's HEAD)")
     submit.add_argument("repo")
     submit.add_argument("model", choices=TARGETS, metavar="TARGET")
     submit.add_argument("task")
@@ -155,8 +160,8 @@ def _print(value, as_json: bool) -> None:
         print(value)
 
 
-def _post_steps(args, repo: Path):
-    """The verify, commit and push steps the command line asks for, or None."""
+def _post_steps(args):
+    """The verify, commit and push steps the command line asks for, as steps(reply, repo), or None."""
     message = args.commit_message
     if args.commit_message_file is not None:
         try:
@@ -177,7 +182,7 @@ def _post_steps(args, repo: Path):
         raise CoclaError("invalid_config", str(exc)) from exc
     from .poststeps import apply
 
-    return lambda reply: apply(reply, repo, verify=args.verify, message=message, push=args.push, timeout=timeout)
+    return lambda reply, repo: apply(reply, repo, verify=args.verify, message=message, push=args.push, timeout=timeout)
 
 
 def _set_config(config: Config, key: str, raw: str) -> dict:
@@ -252,8 +257,36 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"submit", "wait"}:
             from .review import ReviewWorkflow
 
-            workflow = ReviewWorkflow(Path(args.repo), args.model)
-            after = _post_steps(args, workflow.broker.repo)
+            steps = _post_steps(args)
+            repo = Path(args.repo)
+            if args.command == "submit":
+                if args.no_wait and steps is not None:
+                    raise CoclaError("invalid_post_steps", "with --no-wait, pass --verify, --commit-message and --push to wait")
+                if (args.worktree or args.base) and (args.mode != "implement" or not args.worktree):
+                    raise CoclaError("invalid_worktree", "--worktree needs --mode implement; --base needs --worktree")
+            ReviewWorkflow(repo, args.model)  # validates the target before a worktree is made
+            if args.command == "submit" and args.worktree:
+                try:
+                    enabled = Config.load().implement_enabled
+                except (OSError, ValueError) as exc:
+                    raise CoclaError("invalid_config", str(exc)) from exc
+                if not enabled:
+                    raise CoclaError(
+                        "implement_disabled",
+                        "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
+                    )
+                from .gitguard import ensure_worktree, worktree_path
+                from .service import NAME_RE
+
+                session = f"{worktree_path(repo, args.worktree)[1].name}-{args.model}"
+                if not NAME_RE.fullmatch(session):
+                    raise CoclaError(
+                        "invalid_worktree_name",
+                        f"the worker session would be named {session}: lowercase, at most 32 characters; use a shorter NAME",
+                    )
+                repo = ensure_worktree(repo, args.worktree, args.base)
+            workflow = ReviewWorkflow(repo, args.model)
+            after = (lambda reply: steps(reply, workflow.broker.repo)) if steps else None
             if args.command == "submit":
                 def load_config() -> Config:
                     try:
@@ -270,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
                         "implement_disabled",
                         "implement jobs are off; enable them with: herdr-cocla config set implement_enabled true",
                     )
-                return workflow.submit(args.task, service_factory, mode=args.mode, after=after)
+                return workflow.submit(args.task, service_factory, mode=args.mode, after=after, wait=not args.no_wait)
             return workflow.wait(args.request_id, after)
         try:
             config = Config.load()

@@ -359,7 +359,7 @@ class ReviewWorkflow:
 
     def submit(
         self, task: str, service_factory: Callable[[], CoclaService] | None = None, *, mode: str = "review",
-        after: Callable[[dict], dict] | None = None,
+        after: Callable[[dict], dict] | None = None, wait: bool = True,
     ) -> int:
         """Publish a request and wait. With service_factory, start the worker and broker when none is running."""
         if mode not in QUEUE_MODES:
@@ -379,6 +379,12 @@ class ReviewWorkflow:
             atomic_json(self.broker.inbox / f"{request_id}.json", request)
         except (OSError, UnicodeError) as exc:
             raise CoclaError("request_write_failed", str(exc)) from exc
+        if not wait:
+            print(json.dumps({
+                "ok": True, "id": request_id, "repo": str(self.broker.repo), "target": self.target,
+                "wait": ["herdr-cocla", "wait", str(self.broker.repo), self.target, request_id],
+            }, ensure_ascii=False, indent=2))
+            return 0
         return self._wait(request_id, timeout, after)
 
     def _auto_start(self, service: CoclaService) -> None:

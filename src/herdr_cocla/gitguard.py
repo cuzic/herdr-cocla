@@ -12,6 +12,7 @@ other branches are not violations.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -190,3 +191,53 @@ def verify(cwd: Path, before: dict) -> dict:
         # Content as checked, so a later commit can prove it commits exactly this (ADR-0008).
         "worktree_tree": _try_worktree_tree(cwd) if not violations else None,
     }
+
+
+WORKTREE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
+
+
+def worktree_path(repo: Path, name: str) -> tuple[Path, Path]:
+    """(main checkout, worktree path) for NAME; reads Git only."""
+    if not WORKTREE_NAME.fullmatch(name):
+        raise CoclaError("invalid_worktree_name", "worktree name: lowercase letters, digits, '_' and '-'")
+    top = Path(_git(repo.expanduser(), "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    first = _git(top, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+    if "bare" in first[:3]:
+        raise CoclaError("invalid_repo", "--worktree needs a repository with a main checkout, not a bare one")
+    # Nested worktrees belong to the main checkout, not to another worktree.
+    main = Path(first[0].removeprefix("worktree ")).resolve()
+    return main, main / ".worktrees" / f"{main.name}-{name}"
+
+
+def ensure_worktree(repo: Path, name: str, base: str | None = None) -> Path:
+    """The worktree for branch NAME at <top>/.worktrees/<top name>-<NAME>, created if missing.
+
+    Nested in the checkout so agents that trust a directory's children (Claude Code) need no
+    new trust prompt; /.worktrees/ goes into info/exclude so the checkout stays clean. The
+    directory name carries the repository name because session and queue names derive from it.
+    """
+    if base is not None and (not base or base.startswith("-")):
+        raise CoclaError("invalid_base", "base must be a commit or branch name")
+    main, path = worktree_path(repo, name)
+    top = Path(_git(repo.expanduser(), "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    common = top / _git(top, "rev-parse", "--git-common-dir").stdout.strip()
+    if path.exists():
+        if Path(_git(path, "rev-parse", "--show-toplevel").stdout.strip()).resolve() != path:
+            raise CoclaError("worktree_conflict", f"{path} exists but is not a worktree root")
+        if _optional(path, "symbolic-ref", "-q", "HEAD") != f"refs/heads/{name}":
+            raise CoclaError("worktree_conflict", f"{path} is not on branch {name}")
+        return path
+    exclude = common / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+    if "/.worktrees/" not in lines:
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write(("\n" if lines and lines[-1] else "") + "/.worktrees/\n")
+    if _optional(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):
+        if base is not None:
+            raise CoclaError("branch_exists", f"branch {name} exists; omit --base to use it")
+        _git(main, "worktree", "add", str(path), name, timeout=600)
+    else:
+        start = base or _git(top, "rev-parse", "--verify", "HEAD").stdout.strip()
+        _git(main, "worktree", "add", "-b", name, str(path), start, timeout=600)
+    return path
