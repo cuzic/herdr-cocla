@@ -373,6 +373,9 @@ class ReviewWorkflow:
     def _existing_broker(self, *, allow_stopping: bool = False) -> bool:
         started = time.monotonic()
         deadline = started + 2
+        # A broker re-executing itself after an upgrade is back within a moment: do not start another.
+        while not self.broker.is_running() and self._restarting() and time.monotonic() < started + 15:
+            time.sleep(0.1)
         while self.broker.is_running():
             binding = self._read_binding()
             if binding is not None:

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -336,7 +337,12 @@ def main(argv: list[str] | None = None) -> int:
                 # Same terminal and arguments, new code; the lock was released when serve returned.
                 print("Review broker restarting with the newly installed herdr-cocla", file=sys.stderr, flush=True)
                 sys.stdout.flush()
-                os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+                for attempt in range(10):
+                    try:
+                        os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])
+                    except OSError:
+                        time.sleep(3)  # the interpreter may be mid-reinstall
+                raise CoclaError("broker_reexec_failed", "could not restart the broker with the new herdr-cocla")
             return 0
         elif args.command == "config":
             result = (
