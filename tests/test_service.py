@@ -103,6 +103,30 @@ class ServiceTests(unittest.TestCase):
             },
         )
 
+    def test_a_core_restart_during_the_send_stays_running(self):
+        def restart(terminal, prompt, count):
+            raise CoclaError("hc_failed", "the core is restarting",
+                             details={"hc_kind": "unavailable", "hc_hint": "run it again once it has restarted"})
+
+        self.fake.on_send = restart
+        with self.assertRaises(CoclaError) as raised:
+            self.service.delegate("reviewer", "review", "review it", job_id="00000000-0000-4000-8000-000000000002")
+        self.assertEqual(raised.exception.code, "hc_failed")
+        request = json.loads((self.root / "jobs" / "00000000-0000-4000-8000-000000000002" / "request.json").read_text())
+        self.assertEqual(request["state"], "running")  # it may have been typed: delivery unknown
+
+    def test_a_send_that_typed_nothing_is_not_sent_and_not_ready(self):
+        def refuse(terminal, prompt, count):
+            raise CoclaError("hc_failed", "t1 is still starting: its output has not settled",
+                             details={"hc_kind": "unavailable", "hc_hint": "nothing was typed"})
+
+        self.fake.on_send = refuse
+        with self.assertRaises(CoclaError) as raised:
+            self.service.delegate("reviewer", "review", "review it", job_id="00000000-0000-4000-8000-000000000001")
+        self.assertEqual(raised.exception.code, "not_ready")
+        request = json.loads((self.root / "jobs" / "00000000-0000-4000-8000-000000000001" / "request.json").read_text())
+        self.assertEqual((request["state"], request["error_code"]), ("not_sent", "not_ready"))
+
     def test_delegate_returns_validated_result(self):
         self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
         response = self.service.delegate("reviewer", "review", "Review this")

@@ -300,7 +300,11 @@ a problem: path patterns, duplicate ids, unknown `depends_on`, missing specs, an
 Each worker session is named `<checkout>-loop-<id>-<target>`, at most 32 characters, for every
 target and the review target, so the longest id allowed depends on the repository name and the
 longest target name. When max_live_workers is reached, or a session is busy, a submission waits
-for the next pass and does not count as an attempt.
+for the next pass and does not count as an attempt. Nor does a job the worker never took (busy,
+not ready, or stopped at a trust prompt); eight of those in a run, or every target refusing it,
+make the task `blocked_owner` rather than `failed`. A worker that is still starting up (hc says
+nothing was typed, for example under a startup dialog) is `not_ready`, and the broker retries it
+for up to ten minutes.
 
 ## Quick start
 
