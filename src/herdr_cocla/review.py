@@ -699,3 +699,34 @@ def _end_leftovers(processes: dict[int, str], grace: float = 5) -> list[int]:
         while alive() and time.monotonic() < deadline:
             time.sleep(0.1)
     return leftovers
+
+
+def cleanup_queues(retention_days: int) -> list[str]:
+    """Remove idle queue directories whose repository is gone, or untouched for retention_days."""
+    root = Path.home() / "herdr-cocla-reviews"
+    cutoff = time.time() - retention_days * 86400
+    removed = []
+    for queue in sorted(root.iterdir()) if root.is_dir() else []:
+        if not queue.is_dir() or queue.is_symlink():
+            continue
+        try:
+            binding = read_json(queue / ".broker-binding.json", max_bytes=4096, restrict_permissions=False)
+        except CoclaError:
+            binding = {}
+        repo = binding.get("repo") if isinstance(binding.get("repo"), str) else None
+        if ReviewBroker(queue, Path(repo or queue), "cleanup", require_repo=False).is_running():
+            continue
+        if any(_count(queue / name) for name in ("requests", "inflight")):
+            continue  # someone still waits on these
+        newest = max((path.lstat().st_mtime for path in queue.rglob("*")), default=queue.lstat().st_mtime)
+        if (repo and not Path(repo).is_dir()) or newest < cutoff:
+            shutil.rmtree(queue)
+            removed.append(queue.name)
+    return removed
+
+
+def _count(directory: Path) -> int:
+    try:
+        return sum(1 for _ in directory.iterdir())
+    except OSError:
+        return 0

@@ -231,8 +231,10 @@ herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo 
   `rate_limit`, `timeout`, `verify`, `policy`, `needs_input`); `retryable` says whether
   another attempt, perhaps by another worker, may succeed. Choosing that worker is up to you.
 - `herdr-cocla cancel REPO TARGET REQUEST_ID` withdraws a queued request or cancels its job.
-- `herdr-cocla jobs [--state S]` lists jobs. `herdr-cocla cleanup` also forgets finished
-  workers. `submit` refuses a new worker beyond `max_live_workers` (default 8) live ones.
+- `herdr-cocla jobs [--state S]` lists jobs with their duration (and Claude Code's rate
+  limits when observed). `herdr-cocla cleanup` also forgets finished workers and removes
+  idle queue directories whose repository is gone or that are older than `retention_days`;
+  `status` marks a missing repository. `submit` refuses a new worker beyond `max_live_workers` (default 8) live ones.
 - On `submit`/`wait`: `--protect PATTERN` fails the job if the worker changed or deleted an
   existing file matching PATTERN (adding files is fine), `--allowed-paths PATTERN` if it
   changed anything outside, and `--keep-tests` if a changed Rust file lost `#[test]`

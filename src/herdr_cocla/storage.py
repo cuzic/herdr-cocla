@@ -112,7 +112,9 @@ def terminal_lock(root: Path, terminal: str, *, wait_seconds: float = 0) -> Iter
                 owner_pid = int(owner.get("pid", 0))
             except (CoclaError, TypeError, ValueError):
                 owner_pid = 0
-            if owner_pid and not _pid_is_alive(owner_pid):
+            # No owner after a minute: its holder died between mkdir and writing owner.json.
+            ownerless = not owner_pid and _older_than(lock, 60)
+            if ownerless or (owner_pid and not _pid_is_alive(owner_pid)):
                 try:
                     owner_file.unlink(missing_ok=True)
                     lock.rmdir()
@@ -131,6 +133,13 @@ def terminal_lock(root: Path, terminal: str, *, wait_seconds: float = 0) -> Iter
             lock.rmdir()
         except OSError:
             pass
+
+
+def _older_than(path: Path, seconds: float) -> bool:
+    try:
+        return time.time() - path.stat().st_mtime > seconds
+    except OSError:
+        return False
 
 
 def _pid_is_alive(pid: int) -> bool:

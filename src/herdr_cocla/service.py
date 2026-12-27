@@ -624,6 +624,8 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             request["state"] = "finished"
             request["completed_at"] = utc_now()
             request["session_accounted"] = False
+            if limits := self._rate_limits(request):
+                request["rate_limits"] = limits
             atomic_json(job_dir / "request.json", request)
             response = {"ok": True, "job_id": job_id, "result": result}
             try:
@@ -779,6 +781,19 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             self.forget_session(name)
         return gone
 
+    def _rate_limits(self, request: dict) -> dict | None:
+        """Claude Code's last status line rate limits, when the worker is observed."""
+        instance = request.get("claude_instance")
+        if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
+            return None
+        try:
+            snapshot = read_json(self.root / "claude-observations" / instance / "StatusLine.json",
+                                 restrict_permissions=False)
+        except CoclaError:
+            return None
+        limits = snapshot.get("rate_limits") or (snapshot.get("status_line") or {}).get("rate_limits")
+        return limits if isinstance(limits, dict) else None
+
     def list_jobs(self, *, state: str | None = None, limit: int = 100) -> list[dict]:
         jobs = []
         for directory in self.jobs.iterdir():
@@ -790,7 +805,9 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 continue
             jobs.append({key: request.get(key) for key in (
                 "job_id", "state", "mode", "session", "agent", "created_at", "completed_at", "error_code",
-            )} | {"working_directory": request.get("working_directory")})
+            )} | {"working_directory": request.get("working_directory"),
+                  "duration_seconds": _seconds_between(request.get("created_at"), request.get("completed_at")),
+                  "rate_limits": request.get("rate_limits")})
         jobs.sort(key=lambda item: item.get("created_at") or "", reverse=True)
         return jobs[:limit]
 
@@ -805,6 +822,14 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 shutil.rmtree(directory)
                 removed.append(directory.name)
         return {"ok": True, "removed": removed, "sessions_forgotten": self.forget_finished_sessions()}
+
+
+def _seconds_between(start, end) -> float | None:
+    try:
+        parse = lambda value: datetime.fromisoformat(str(value).replace("Z", "+00:00"))  # noqa: E731
+        return round((parse(end) - parse(start)).total_seconds(), 1)
+    except ValueError:
+        return None
 
 
 ROUTING_ENV_NAMES = {

@@ -146,7 +146,7 @@ def project_status(root: Path, queues: list[Path]) -> dict:
                         if client == "codex":
                             codex.append(address)
         row.update({
-            "repo": repo, "broker_state": state, "broker_terminal": broker_terminal,
+            "repo": repo, "repo_exists": isinstance(repo, str) and Path(repo).is_dir(), "broker_state": state, "broker_terminal": broker_terminal,
             "claude_session": session, "claude_terminal": claude,
             "claude_state": claude_data.get("state"),
             "claude_observation": read_observation(root, record) if claude else {"state": "unavailable"},
@@ -179,7 +179,7 @@ def format_status(result: dict) -> str:
         if worker == "claude":
             observation = f'observation={row["claude_observation"].get("last_event", {}).get("event", row["claude_observation"]["state"])}  '
         lines.append(
-            f'{row["queue"]}  {row["repo"] or "?"}  '
+            f'{row["queue"]}  {row["repo"] or "?"}{" (missing)" if row["repo"] and not row["repo_exists"] else ""}  '
             f'broker={row["broker_state"]}/{row["broker_terminal"] or "?"}  '
             f'{worker}={row["claude_session"] or "?"}/{row["claude_status"] or row["claude_state"] or "?"}  '
             f'{observation}client={clients}  pending={row["pending"]}  inflight={row["inflight"]}'
