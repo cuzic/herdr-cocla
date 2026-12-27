@@ -307,6 +307,14 @@ class Driver:
             top = _run(["git", "rev-parse", "--show-toplevel"], worktree).stdout.strip()
             if not top or Path(top).resolve() != worktree.resolve():
                 raise CoclaError("worktree_conflict", f"{worktree} is not a worktree of its own; not resetting it")
+            # A worker whose job timed out or whose delivery was unknown may still be writing here:
+            # stop every worker of this worktree before the reset, or put the attempt off.
+            # Every target, not only targets_used: a reopened task or an unknown submit leaves gaps there.
+            for used in dict.fromkeys([*task["targets"], task["review"]]):
+                code, reply = _cli("stop", str(worktree), used)
+                if code != 0 or reply.get("ok") is False:
+                    return self.put_off(task, "implement", f"stopping {used} before the reset failed:"
+                                                           f" {self.error_text(reply) or reply.get('state')}")
             _run(["git", "reset", "-q", "--hard"], worktree)  # a failed attempt's leftovers; the loop owns it
             _run(["git", "clean", "-qfd"], worktree)
         args = ["submit", str(self.repo), target, "--mode", "implement", "--worktree", branch, "--no-wait"]
@@ -333,14 +341,8 @@ class Driver:
         code_name = (reply.get("error") or {}).get("code", "submit_failed") if code != 0 or not reply.get("ok") else None
         failure = classify(code_name)
         if code_name and failure["cause"] == "busy":  # nothing was queued: try again next pass, no attempt used
-            run.update(request=None, kind=kind)
             self.full = self.full or code_name == "capacity"
-            since = run.setdefault("put_off_since", int(time.time()))
-            if time.time() - since >= PUT_OFF_NOTICE and not run.get("put_off_noticed"):
-                run["put_off_noticed"] = True
-                self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {kind} put off for an hour:"
-                            f" {code_name}; stop idle workers (herdr-cocla jobs) to free a slot")
-            return self.note(task, f"{kind} submit to {target} put off: {code_name}")
+            return self.put_off(task, kind, f"submit to {target}: {code_name}")
         run.pop("put_off_since", None)
         run.pop("put_off_noticed", None)
         task["attempts"] += kind == "implement"
@@ -560,6 +562,17 @@ class Driver:
             self.inbox(task, state, reason)
         if state in {"failed", "blocked_owner", "pr_open"}:
             self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {state}: {reason.splitlines()[0]}")
+
+    def put_off(self, task: dict, kind: str, why: str) -> None:
+        """Leave the submission to the next pass, without using an attempt; tell the owner once after an hour."""
+        run = task["run"]
+        run.update(request=None, kind=kind)
+        since = run.setdefault("put_off_since", int(time.time()))
+        if time.time() - since >= PUT_OFF_NOTICE and not run.get("put_off_noticed"):
+            run["put_off_noticed"] = True
+            self.inbox(task, f"{kind} put off for an hour", why)
+            self.notify(f"herdr-cocla loop {self.repo.name} {task.get('id', '?')}: {kind} put off for an hour: {why}")
+        self.note(task, f"{kind} put off: {why}")
 
     def inbox(self, task: dict, title: str, body: str) -> None:
         with (self.repo / ".loop" / "owner-inbox.md").open("a", encoding="utf-8") as inbox:
