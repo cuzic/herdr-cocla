@@ -29,6 +29,8 @@ HOURLY_SUBMISSIONS = 12
 FAILED_IN_A_ROW = 5
 FALLBACK_CAUSES = {"rate_limit", "trust_prompt", "sandbox"}
 SEND_BACK_CAUSES = {"verify", "policy"}
+NOT_DELIVERED_CAUSES = {"busy", "trust_prompt"}  # the worker never got the task: no attempt used
+NOT_DELIVERED_LIMIT = 8
 ACTIVE = {"running", "reviewing"}
 SPEC_BYTES = 60_000
 PUT_OFF_NOTICE = 3600
@@ -501,6 +503,12 @@ class Driver:
             questions = (reply.get("result") or {}).get("questions") or []
             return self.stop_task(task, "blocked_owner", "the worker needs input:\n"
                                   + "\n".join(f"- {q}" for q in questions))
+        if cause in NOT_DELIVERED_CAUSES:
+            task["attempts"] -= 1
+            run["not_delivered"] = run.get("not_delivered", 0) + 1
+            if run["not_delivered"] >= NOT_DELIVERED_LIMIT:
+                return self.stop_task(task, "blocked_owner", f"the workers took no task {NOT_DELIVERED_LIMIT} times"
+                                      f" (last: {cause}: {self.error_text(reply)}); check them before setting the task to todo")
         if cause in SEND_BACK_CAUSES:
             job = reply.get("job_id")
             check = (reply.get("result") or {}).get("git_check") or {}

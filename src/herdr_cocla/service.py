@@ -588,9 +588,19 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                 sent_at = time.monotonic()
                 self.hc.send_wait(terminal, self._prompt(request), timeout)
             except CoclaError as exc:
-                if exc.code == "hc_failed" and exc.details.get("hc_kind") in {"not_found", "finished", "invalid_params"}:
-                    request.update(state="not_sent", error_code=exc.code, hc_kind=exc.details["hc_kind"])
+                kind = exc.details.get("hc_kind")
+                if exc.code == "hc_failed" and kind in {"not_found", "finished", "invalid_params", "unavailable"}:
+                    # unavailable: hc typed nothing, e.g. a worker still starting up (a startup dialog on screen).
+                    code = "not_ready" if kind == "unavailable" else exc.code
+                    request.update(state="not_sent", error_code=code, hc_kind=kind)
                     atomic_json(job_dir / "request.json", request)
+                    if request.get("workspace_result_dir"):
+                        shutil.rmtree(request["workspace_result_dir"], ignore_errors=True)
+                    if code == "not_ready":  # the broker retries it, like a busy worker
+                        raise CoclaError(
+                            "not_ready", f"{spec.display} terminal took no input: {exc.message}",
+                            details={"job_id": job_id, "terminal": terminal, "hc_hint": exc.details.get("hc_hint")},
+                        ) from exc
                 if exc.code == "hc_timeout" or "timeout" in str(exc.details.get("hc_kind", "")):
                     raise self._timed_out(job_dir, request, terminal) from exc
                 raise

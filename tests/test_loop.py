@@ -256,6 +256,18 @@ class LoopTests(unittest.TestCase):
         self.assertEqual([c[2] for c in self.cocla.commands("submit")], ["muse", "codex"])
         self.assertIn("Hooks need review", (self.repo / ".loop" / "owner-inbox.md").read_text())
 
+    def test_undelivered_jobs_use_no_attempt_and_reach_the_owner_after_a_limit(self):
+        loop.run_once(self.repo)
+        for _ in range(loop.NOT_DELIVERED_LIMIT):
+            self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "busy", "retryable": True},
+                                           "error": {"code": "not_ready", "message": "took no input"}}, None))
+            loop.run_once(self.repo)
+            self.assertLessEqual(self.queue()["tasks"][0]["attempts"], 1)  # only the one just submitted
+        task = self.queue()["tasks"][0]
+        self.assertEqual(task["attempts"], 0)
+        self.assertEqual(task["state"], "blocked_owner")
+        self.assertIn("took no task", task["reason"])
+
     def test_needs_input_blocks_on_the_owner(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "result": {"questions": ["Which API?"]},
