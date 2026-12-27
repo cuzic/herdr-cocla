@@ -62,7 +62,7 @@
 - broker が死んで依頼を取り下げられなかったとき（ジョブが走ったかもしれない）は、二重実行を避けて blocked_owner にする。submit の応答が読めなかったときも同じ。
 - その他の retryable → 同じ AI でやり直す。
   - その前に、worktree を `git reset --hard` と `git clean -fd` で戻す。この worktree はループ専用。そのフォルダが独立した worktree でなければ（親のチェックアウトを巻き込むので）戻さずに failed にする。
-  - 戻す前に、このタスクで使った worker をすべて `stop` する（0.7.5）。timeout や送達不明（interrupted_unknown）の worker は、まだ worktree に書いていることがあるため。止められなければ戻さず、試行に数えずに次の周へ回す。
+  - 戻す前に、このタスクで使った worker をすべて `stop` する（0.7.5）。timeout や送達不明（interrupted_unknown）の worker は、まだ worktree に書いていることがあるため。止めるのは targets と review のすべて（targets_used だけでは、todo に戻したタスクや送信結果が不明な投入の worker が漏れる）。止められなければ戻さず、試行に数えずに次の周へ回し、1 時間続いたらオーナーに 1 度知らせる。このため戻すたびに worker は新しく起動し、会話は引き継がない。
 - 同じ AI で同じ cause が 3 回続いたら、次の AI に回す。
 - targets を使い切るか、implement が 8 回になったら failed にする。
 - needs_input は blocked_owner にし、worker の質問を owner-inbox に書く。

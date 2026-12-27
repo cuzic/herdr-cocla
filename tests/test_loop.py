@@ -151,7 +151,8 @@ class LoopTests(unittest.TestCase):
         self.cocla.stop_fails = False
         loop.run_once(self.repo)
         calls = [c[:3] for c in self.cocla.calls if c[0] in {"stop", "submit"}]
-        self.assertEqual(calls[-2:], [("stop", str(worktree), "muse"), ("submit", str(self.repo.resolve()), "muse")])
+        self.assertEqual(calls[-4:], [("stop", str(worktree), t) for t in ("muse", "codex", "sonnet")]
+                         + [("submit", str(self.repo.resolve()), "muse")])
         self.assertEqual((worktree / "docs" / "t1.md").read_text(), "# Add the thing\n\nDo it.\n")
 
     def test_failed_verify_goes_back_to_the_same_worker_on_its_changes(self):
