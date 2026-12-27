@@ -25,12 +25,15 @@ class FakeCocla:
         self.replies = []  # (exit code, reply, worktree edit) per wait
         self.count = 0
         self.submit_errors = []  # error codes for the next submits
+        self.stop_fails = False
 
     def __call__(self, *args, env=None):
         self.calls.append(args)
         command = args[0]
         if command == "submit" and self.submit_errors:
             return 1, {"ok": False, "error": {"code": self.submit_errors.pop(0), "message": "x"}}
+        if command == "stop" and self.stop_fails:
+            return 1, {"ok": False, "state": "stop_pending"}
         if command == "submit":
             self.count += 1
             repo = Path(args[1])
@@ -132,6 +135,24 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(git(self.origin, "log", "-1", "--format=%s", "loop-t1"), "work")
         self.assertIn("--remove-worktree", self.cocla.commands("stop")[-1])
         self.assertFalse(any("merge" in call for call in self.gh))
+
+    def test_a_worker_is_stopped_before_its_worktree_is_reset(self):
+        # f696: delivery unknown, the worker kept writing; the retry must not reset under it.
+        loop.run_once(self.repo)
+        worktree = Path(self.queue()["tasks"][0]["run"]["worktree"])
+        self.cocla.stop_fails = True
+        self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "timeout", "retryable": True},
+                                       "error": {"code": "interrupted_unknown"}},
+                                   lambda wt: (wt / "docs" / "t1.md").write_text("worker still writing\n")))
+        loop.run_once(self.repo)
+        self.assertEqual((worktree / "docs" / "t1.md").read_text(), "worker still writing\n")  # not reset
+        self.assertEqual(len(self.cocla.commands("submit")), 1)
+        self.assertEqual(self.queue()["tasks"][0]["attempts"], 1)
+        self.cocla.stop_fails = False
+        loop.run_once(self.repo)
+        calls = [c[:3] for c in self.cocla.calls if c[0] in {"stop", "submit"}]
+        self.assertEqual(calls[-2:], [("stop", str(worktree), "muse"), ("submit", str(self.repo.resolve()), "muse")])
+        self.assertEqual((worktree / "docs" / "t1.md").read_text(), "# Add the thing\n\nDo it.\n")
 
     def test_failed_verify_goes_back_to_the_same_worker_on_its_changes(self):
         loop.run_once(self.repo)

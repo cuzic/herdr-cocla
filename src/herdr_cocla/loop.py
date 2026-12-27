@@ -307,6 +307,14 @@ class Driver:
             top = _run(["git", "rev-parse", "--show-toplevel"], worktree).stdout.strip()
             if not top or Path(top).resolve() != worktree.resolve():
                 raise CoclaError("worktree_conflict", f"{worktree} is not a worktree of its own; not resetting it")
+            # A worker whose job timed out or whose delivery was unknown may still be writing here:
+            # stop every worker of this worktree before the reset, or put the attempt off.
+            for used in run["targets_used"]:
+                code, reply = _cli("stop", str(worktree), used)
+                if code != 0 or reply.get("ok") is False:
+                    run.update(request=None, kind="implement")
+                    return self.note(task, f"implement put off: stopping {used} before the reset failed:"
+                                           f" {self.error_text(reply) or reply.get('state')}")
             _run(["git", "reset", "-q", "--hard"], worktree)  # a failed attempt's leftovers; the loop owns it
             _run(["git", "clean", "-qfd"], worktree)
         args = ["submit", str(self.repo), target, "--mode", "implement", "--worktree", branch, "--no-wait"]
