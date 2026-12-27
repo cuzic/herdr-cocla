@@ -279,6 +279,17 @@ times; eight attempts, or every target used, make the task `failed`. `needs_inpu
 (`max_per_hour`), and five failed tasks in a row set `halted` in the queue until you remove
 it. See [ADR-0013](docs/adr/0013-loop-driver.md).
 
+The driver reads `.loop/queue.json` from REPO's local checkout and never pulls it: a queue change
+merged through a pull request takes effect only once someone fast-forwards that checkout
+(`git -C REPO pull --ff-only`). Until then the driver sees the old queue, or `no_queue`.
+
+`herdr-cocla loop REPO --check` validates the queue without submitting anything and exits 1 on
+a problem: path patterns, duplicate ids, unknown `depends_on`, missing specs, and ids too long.
+Each worker session is named `<checkout>-loop-<id>-<target>`, at most 32 characters, for every
+target and the review target, so the longest id allowed depends on the repository name and the
+longest target name. When max_live_workers is reached, or a session is busy, a submission waits
+for the next pass and does not count as an attempt.
+
 ## Quick start
 
 ```sh

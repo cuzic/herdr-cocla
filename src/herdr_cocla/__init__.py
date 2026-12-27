@@ -1,4 +1,4 @@
 """Interactive Claude Code delegation over herdr-core."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 

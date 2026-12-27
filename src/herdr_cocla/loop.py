@@ -21,6 +21,7 @@ from . import gitguard
 from .errors import CoclaError
 from .failures import classify
 from .poststeps import OUTPUT_TAIL_LINES, pattern_regex
+from .service import NAME_RE
 
 MAX_ATTEMPTS = 8
 SAME_FAILURE_LIMIT = 3
@@ -44,6 +45,34 @@ def run_once(repo: Path) -> dict:
         except BlockingIOError:
             return {"ok": True, "skipped": "another loop pass is running"}
         return Driver(repo, queue_path).run()
+
+
+def check(repo: Path) -> dict:
+    """Validate REPO/.loop/queue.json without submitting anything: what start would refuse."""
+    repo = repo.resolve()
+    queue_path = repo / ".loop" / "queue.json"
+    if not queue_path.is_file():
+        raise CoclaError("no_queue", f"{queue_path} not found")
+    try:
+        driver = Driver(repo, queue_path)
+        tasks = driver.queue["tasks"]
+        ids = [t.get("id") for t in tasks]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise CoclaError("invalid_queue", f"{queue_path}: {exc}") from exc
+    problems = {}
+    for index, task in enumerate(tasks):
+        found = []
+        try:
+            if ids.count(task.get("id")) > 1:
+                found.append("the id is used by more than one task")
+            found += [f"depends_on {dep!r} is not a task id" for dep in task.get("depends_on", []) if dep not in ids]
+            if problem := driver.problem(task):
+                found.append(problem)
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+            found.append(f"malformed task entry: {exc!r}")
+        if found:
+            problems.setdefault(str(task.get("id") if isinstance(task, dict) else index), []).extend(found)
+    return {"ok": not problems, "tasks": len(tasks), "problems": problems}
 
 
 def _now() -> str:
@@ -76,6 +105,7 @@ class Driver:
         self.queue = json.loads(queue_path.read_text(encoding="utf-8"))
         self.saved = copy.deepcopy(self.queue)
         self.actions: list[str] = []
+        self.full = False  # max_live_workers reached: nothing more goes out this pass
 
     # ---- queue file ------------------------------------------------------------------
     def save(self) -> None:
@@ -129,7 +159,7 @@ class Driver:
             if sum(t.get("state") in ACTIVE for t in tasks) >= int(self.queue.get("max_parallel", 1)):
                 break
             if self.blocked():
-                stopped = "hourly submission limit"
+                stopped = "max_live_workers reached" if self.full else "hourly submission limit"
                 break
             try:
                 self.start(task)
@@ -157,26 +187,35 @@ class Driver:
         )
 
     # ---- starting and submitting -------------------------------------------------------------
-    def start(self, task: dict) -> None:
+    def problem(self, task: dict) -> str | None:
+        """Why start would refuse TASK whatever the queue's state, or None."""
         for pattern in [*task.get("protect", []), *task.get("allowed_paths", [])]:
             try:
                 pattern_regex(pattern)
             except CoclaError:
-                self.stop_task(task, "blocked_owner", f"not a path pattern in protect/allowed_paths: {pattern!r}")
-                return
+                return f"not a path pattern in protect/allowed_paths: {pattern!r}"
         branch = f"loop-{task['id']}"  # never main or someone's branch
         if not gitguard.WORKTREE_NAME.fullmatch(branch):
-            self.stop_task(task, "blocked_owner", "the task id must be [a-z0-9][a-z0-9_-]*, at most 26 characters")
-            return
+            return "the task id must be [a-z0-9][a-z0-9_-]*, at most 26 characters"
+        if not task.get("targets") or not task.get("review"):
+            return "the task needs targets and a review target"
+        # Worker sessions are named <worktree folder>-<target>, at most 32 characters.
+        folder = gitguard.worktree_path(self.repo, branch)[1].name
+        for target in [*task["targets"], task["review"]]:
+            if not NAME_RE.fullmatch(f"{folder}-{target}"):
+                return (f"the session for {target} would be {folder}-{target}, over 32 characters;"
+                        f" shorten the id to at most {31 - len(folder) + len(task['id']) - len(target)} characters")
+        if not (self.repo / task["spec"]).is_file():
+            return f"spec {task['spec']} not found"
+        return None
+
+    def start(self, task: dict) -> None:
+        if problem := self.problem(task):
+            return self.stop_task(task, "blocked_owner", problem)
+        branch = f"loop-{task['id']}"
         if not task.get("run") and _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                         self.repo).stdout:
             self.stop_task(task, "blocked_owner", f"branch {branch} exists but this task never ran; remove it")
-            return
-        if not task.get("targets") or not task.get("review"):
-            self.stop_task(task, "blocked_owner", "the task needs targets and a review target")
-            return
-        if not (self.repo / task["spec"]).is_file():
-            self.stop_task(task, "blocked_owner", f"spec {task['spec']} not found")
             return
         _run(["git", "fetch", "-q", "origin"], self.repo)
         head = _run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], self.repo).stdout.strip()
@@ -218,12 +257,16 @@ class Driver:
 
     def submitted(self, task: dict, target: str, kind: str, code: int, reply: dict) -> None:
         run = task["run"]
+        code_name = (reply.get("error") or {}).get("code", "submit_failed") if code != 0 or not reply.get("ok") else None
+        failure = classify(code_name)
+        if code_name and failure["cause"] == "busy":  # nothing was queued: try again next pass, no attempt used
+            run.update(request=None, kind=kind)
+            self.full = self.full or code_name == "capacity"
+            return self.note(task, f"{kind} submit to {target} put off: {code_name}")
         task["attempts"] += kind == "implement"
         entry = {"at": _now(), "submitted": int(time.time()), "kind": kind, "target": target}
         task["history"].append(entry)
-        if code != 0 or not reply.get("ok"):
-            code_name = (reply.get("error") or {}).get("code", "submit_failed")
-            failure = classify(code_name)
+        if code_name:
             entry["cause"] = failure["cause"] if failure["cause"] != "error" else code_name
             run.update(request=None, kind=kind)
             self.note(task, f"{kind} submit to {target} failed: {code_name}")
@@ -341,7 +384,7 @@ class Driver:
             self.submit_implement(task) if kind == "implement" else self.submit_review(task)
 
     def blocked(self) -> bool:
-        return bool(self.stop_reason()) or self.submissions_last_hour() >= int(
+        return self.full or bool(self.stop_reason()) or self.submissions_last_hour() >= int(
             self.queue.get("max_per_hour", HOURLY_SUBMISSIONS))
 
     def same_failures(self, task: dict) -> int:
