@@ -529,7 +529,7 @@ class ReviewWorkflow:
             except CoclaError:
                 if (self.broker.results / name).exists():
                     return {"ok": True, "id": request_id, "already_completed": True}
-                if time.monotonic() >= deadline:
+                if (service.jobs / job_id).exists() or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.2)
 
