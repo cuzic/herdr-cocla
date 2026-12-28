@@ -414,6 +414,8 @@ class Driver:
             # The worktree changed after the job's check (a late write, a stray file): its changes
             # can no longer be trusted as that job's. Reset and implement again; no attempt used.
             self.note(task, f"continuing {run['continue_job']} refused ({self.error_text(reply)}); starting over")
+            run["feedback"] = ((run.get("feedback") or "") + f"\n\nThe worktree was reset: the changes of job"
+                               f" {run['continue_job']} are gone. Implement the task from the start.").strip()
             run["continue_job"] = None
             return self.submit_implement(task)
         run.pop("put_off_since", None)

@@ -258,6 +258,8 @@ class LoopTests(unittest.TestCase):
         self.assertIn("--continue-from", refused)
         self.assertNotIn("--continue-from", again)
         self.assertIn("boom", again[-1])
+        self.assertIn("changes of job j1 are gone", again[-1])
+        self.assertIn("stop", [call[0] for call in self.cocla.calls[-6:]])  # workers stopped before the reset
         task = self.queue()["tasks"][0]
         self.assertEqual((task["state"], task["attempts"]), ("running", 2))
 
