@@ -410,6 +410,14 @@ class Driver:
         if code_name and failure["cause"] == "busy":  # nothing was queued: try again next pass, no attempt used
             self.full = self.full or code_name == "capacity"
             return self.put_off(task, kind, f"submit to {target}: {code_name}")
+        if code_name == "continue_mismatch" and run.get("continue_job"):
+            # The worktree changed after the job's check (a late write, a stray file): its changes
+            # can no longer be trusted as that job's. Reset and implement again; no attempt used.
+            self.note(task, f"continuing {run['continue_job']} refused ({self.error_text(reply)}); starting over")
+            run["feedback"] = ((run.get("feedback") or "") + f"\n\nThe worktree was reset: the changes of job"
+                               f" {run['continue_job']} are gone. Implement the task from the start.").strip()
+            run["continue_job"] = None
+            return self.submit_implement(task)
         run.pop("put_off_since", None)
         run.pop("put_off_noticed", None)
         task["attempts"] += kind == "implement"

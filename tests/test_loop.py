@@ -247,6 +247,22 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(again[again.index("--continue-from") + 1], "j1")
         self.assertIn("boom", again[-1])
 
+    def test_a_refused_continuation_starts_over_with_the_feedback_and_no_extra_attempt(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((1, {"ok": False, "job_id": "j1", "result": {"git_check": {"ok": True}},
+                                       "verify": [{"command": "true", "exit_code": 1, "output": "boom"}],
+                                       "failure": {"cause": "verify", "retryable": True}}, None))
+        self.cocla.submit_errors = ["continue_mismatch"]
+        loop.run_once(self.repo)
+        refused, again = self.cocla.commands("submit")[-2:]
+        self.assertIn("--continue-from", refused)
+        self.assertNotIn("--continue-from", again)
+        self.assertIn("boom", again[-1])
+        self.assertIn("changes of job j1 are gone", again[-1])
+        self.assertIn("stop", [call[0] for call in self.cocla.calls[-6:]])  # workers stopped before the reset
+        task = self.queue()["tasks"][0]
+        self.assertEqual((task["state"], task["attempts"]), ("running", 2))
+
     def test_rate_limit_falls_back_and_repeated_failures_move_on(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "failure": {"cause": "rate_limit", "retryable": True}}, None))

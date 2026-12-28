@@ -26,6 +26,8 @@ from .errors import CoclaError
 # sandboxed process (for example a backgrounded build) is still running.
 SANDBOX_MARKER = ".tbh-sandbox-mountpoint."
 
+RESULT_DIR_PATTERN = "/.herdr-cocla-*/"  # workers' answer directories (service.py)
+
 # Files Git leaves in the worktree's git dir while an operation is in progress.
 IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG")
 
@@ -119,6 +121,22 @@ def remove_sandbox_residue(cwd: Path) -> list[str]:
     return removed
 
 
+def exclude_result_dirs(cwd: Path) -> None:
+    """Keep workers' answer directories (.herdr-cocla-<job>/) out of every Git check.
+
+    One left by a job that timed out would otherwise make the worktree dirty or break a continuation.
+    """
+    exclude = cwd / _git(cwd, "rev-parse", "--git-path", "info/exclude").stdout.strip()
+    lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+    if RESULT_DIR_PATTERN not in lines:
+        try:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            with exclude.open("a", encoding="utf-8") as handle:
+                handle.write(("\n" if lines and lines[-1] else "") + RESULT_DIR_PATTERN + "\n")
+        except OSError as exc:
+            raise CoclaError("git_failed", f"cannot write {exclude}: {exc}") from exc
+
+
 def snapshot(cwd: Path, continue_from: dict | None = None) -> dict:
     """Record the worktree before an implement job; it must be a clean worktree root.
 
@@ -129,6 +147,7 @@ def snapshot(cwd: Path, continue_from: dict | None = None) -> dict:
     if top != cwd:
         raise CoclaError("not_worktree_root", f"implement jobs need the worktree root as session directory, got {cwd} in {top}")
     residue = remove_sandbox_residue(cwd)
+    exclude_result_dirs(cwd)
     pending = changes(cwd)
     if pending and continue_from is not None:
         head = _git(cwd, "rev-parse", "--verify", "HEAD").stdout.strip()

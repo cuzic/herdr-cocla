@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from herdr_cocla.errors import CoclaError
-from herdr_cocla.gitguard import changes, ensure_worktree
+from herdr_cocla.gitguard import changes, ensure_worktree, snapshot, verify
 
 
 class EnsureWorktreeTests(unittest.TestCase):
@@ -34,6 +34,17 @@ class EnsureWorktreeTests(unittest.TestCase):
         self.assertEqual(changes(self.repo), [])  # the main checkout stays clean
         self.assertEqual(ensure_worktree(self.repo, "feat-a"), path)
         self.assertEqual(ensure_worktree(path, "feat-a"), path)  # also from inside a worktree
+
+    def test_a_left_over_answer_directory_neither_dirties_nor_breaks_a_continuation(self):
+        path = ensure_worktree(self.repo, "feat-c")
+        before = snapshot(path)
+        (path / "a.txt").write_text("two\n")
+        check = verify(path, before)
+        (path / ".herdr-cocla-j1").mkdir()
+        (path / ".herdr-cocla-j1" / "result.json").write_text("{}")  # a timed-out job's answer
+        snapshot(path, check)  # continuing: no continue_mismatch
+        (path / "a.txt").write_text("one\n")
+        snapshot(path)  # clean but for the answer: no worktree_dirty
 
     def test_worktree_started_from_a_worktree_branches_at_its_head(self):
         first = ensure_worktree(self.repo, "one")
