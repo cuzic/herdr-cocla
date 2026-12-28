@@ -264,7 +264,9 @@ See [ADR-0007](docs/adr/0007-implement-mode.md), [ADR-0008](docs/adr/0008-post-j
 from a systemd user timer every 5 minutes (`docs/systemd/`). Each task is implemented in its
 own worktree (branch `loop-<id>`) by its first target, checked by the driver itself (`verify`, `protect`,
 `allowed_paths`, fewer Rust `#[test]` functions), committed, reviewed read-only by `review`,
-pushed and opened as a pull request. The driver never merges.
+pushed and opened as a pull request. The driver never merges. Collecting an implement job
+(its `verify` and commit) runs in a background process, under systemd in its own scope, so a
+pass takes seconds even when `verify` queues for an hour; the next pass reads its answer.
 
 ```json
 {

@@ -1,7 +1,8 @@
 """herdr-cocla loop REPO --once: one pass over REPO/.loop/queue.json (ADR-0013).
 
 The driver is a client of herdr-cocla: it calls submit, wait, cancel and stop, runs the
-task's verify itself (through wait's post-job steps), and opens pull requests. It never merges.
+task's verify itself (through wait's post-job steps, in a background process so a pass stays
+short), and opens pull requests. It never merges.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +24,7 @@ from .errors import CoclaError
 from .failures import classify
 from .poststeps import OUTPUT_TAIL_LINES, pattern_regex
 from .service import NAME_RE
+from .storage import process_instance
 
 MAX_ATTEMPTS = 8
 SAME_FAILURE_LIMIT = 3
@@ -118,6 +121,59 @@ def _cli(*args: str, env: dict | None = None) -> tuple[int, dict]:
     return child.returncode, {"ok": False, "error": {"code": "cli_result_unknown", "message": child.stderr[-2000:]}}
 
 
+def _systemd_run_prefix() -> list[str]:
+    """Under a oneshot unit, systemd ends the unit's processes when the pass ends: run in a scope of its own."""
+    if not os.environ.get("INVOCATION_ID") or not shutil.which("systemd-run"):
+        return []
+    prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+    try:
+        version = int(subprocess.run(["systemd-run", "--version"], capture_output=True, text=True,
+                                     timeout=10).stdout.split()[1])
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        return prefix
+    # 254+ expands "$" in the command line, and a verify command or commit message may hold one.
+    return prefix + ["--expand-environment=no"] if version >= 254 else prefix
+
+
+def _spawn_wait(out: Path, args: list[str], env: dict | None) -> int:
+    """Start `herdr-cocla ARGS` detached from this pass; it writes {request, code, reply} to OUT. Returns its PID."""
+    argv = [sys.executable, "-P", "-c", "import sys; from herdr_cocla.loop import _wait_to_file;"
+            " _wait_to_file(sys.argv[1], sys.argv[2:])", str(out), *args]
+    prefix = _systemd_run_prefix()
+    with open(f"{out}.log", "wb") as log:  # why a wait ended without an answer (systemd-run refused, a crash)
+        pid = subprocess.Popen([*prefix, *argv], env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                               stdout=log, stderr=log).pid
+    deadline = time.monotonic() + 5
+    while prefix and time.monotonic() < deadline:  # moved out of the pass's cgroup before the pass may end
+        try:
+            if ".scope" in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8"):
+                break
+        except OSError:
+            break
+        time.sleep(0.05)
+    return pid
+
+
+def _wait_to_file(out: str, args: list[str]) -> None:
+    code, reply = _cli(*args)
+    temporary = Path(out + ".tmp")
+    temporary.write_text(json.dumps({"request": args[3] if len(args) > 3 else None, "code": code, "reply": reply}),
+                         encoding="utf-8")
+    os.replace(temporary, out)
+
+
+def _alive(post: dict) -> bool:
+    if post.get("instance"):
+        return process_instance(post["pid"]) == post["instance"]
+    try:  # no /proc (macOS): the PID, for as long as a wait may take
+        os.kill(post["pid"], 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return time.time() - post.get("since", 0) < CLI_TIMEOUT + 600
+
+
 def _run(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=600)
 
@@ -198,7 +254,7 @@ class Driver:
         exclude = (self.repo / common) / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
-        missing = [line for line in ("/.loop/state.json", "/.loop/.lock", "/.loop/owner-inbox.md") if line not in lines]
+        missing = [line for line in ("/.loop/state.json", "/.loop/.lock", "/.loop/owner-inbox.md", "/.loop/.wait-*") if line not in lines]
         if missing:
             with exclude.open("a", encoding="utf-8") as handle:
                 handle.write(("\n" if lines and lines[-1] else "") + "\n".join(missing) + "\n")
@@ -407,7 +463,12 @@ class Driver:
                 args += ["--verify", task["verify"]]
             args += ["--keep-tests", "--commit-message", f"{task['id']}: {self.title(task)}\n\nherdr-cocla loop,"
                      f" attempt {task['attempts']} by {run['wait_target']}."]
-        code, reply = _cli(*args, env=self.env(task))
+        if run["kind"] == "implement":  # verify may queue for an hour: never inside the pass
+            code, reply = self.background_wait(task, args)
+            if code is None:
+                return  # the wait runs in the background
+        else:
+            code, reply = _cli(*args, env=self.env(task))
         if code == 3:
             return  # still running
         if (reply.get("error") or {}).get("code") == "cli_result_unknown":  # e.g. killed mid-verify or mid-commit
@@ -434,6 +495,46 @@ class Driver:
             run.update(late_job=reply["job_id"], late_since=int(time.time()))
             return self.note(task, f"delivery of job {reply['job_id']} unknown; waiting for a late result")
         self.failed_attempt(task, reply.get("failure") or {"cause": "error", "retryable": True}, reply)
+
+    def background_wait(self, task: dict, args: list[str], spawn: bool = True) -> tuple[int | None, dict | None]:
+        """An implement job's wait (with its verify and commit) runs outside the pass; (None, None) while it does."""
+        run = task["run"]
+        out = self.repo / ".loop" / f".wait-{task['id']}-{run['request']}.json"  # one per request: an old child never writes over it
+        if post := run.get("post"):
+            try:
+                result = json.loads(out.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = None
+            if not (isinstance(result, dict) and result.get("request") == run["request"]
+                    and isinstance(result.get("reply"), dict)):
+                result = None  # none yet, or an earlier request's (the task was reset meanwhile)
+            if result is not None:
+                run.pop("post")  # the file stays until the next spawn: a pass that dies now reads it again
+                if result.get("code") != 3 or not spawn:
+                    return result.get("code"), result["reply"]
+            elif _alive(post):
+                return None, None  # still running
+            else:
+                run.pop("post")
+                try:
+                    log = Path(f"{out}.log").read_text(encoding="utf-8", errors="replace")[-500:].strip()
+                except OSError:
+                    log = ""
+                return 1, {"ok": False, "error": {"code": "cli_result_unknown", "message":
+                                                  f"the background wait (pid {post['pid']}) ended without a result"
+                                                  + (f": {log}" if log else "")}}
+        try:
+            self.exclude_state()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for stale in (self.repo / ".loop").glob(f".wait-{task['id']}-*"):
+            stale.unlink(missing_ok=True)
+        try:
+            pid = _spawn_wait(out, args, self.env(task))
+        except OSError as exc:
+            return 1, {"ok": False, "error": {"code": "cli_result_unknown", "message": f"could not start the wait: {exc}"}}
+        run["post"] = {"pid": pid, "instance": process_instance(pid), "since": int(time.time())}
+        return self.background_wait(task, args, spawn=False) if out.exists() else (None, None)
 
     def late_result(self, task: dict) -> None:
         """Take a late result of a job whose delivery was unknown, or give up and retry."""
