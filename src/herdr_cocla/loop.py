@@ -650,8 +650,13 @@ class Driver:
     def check_pr(self, task: dict) -> None:
         if not task.get("pr"):
             return
-        state = _run(["gh", "pr", "view", task["pr"], "--json", "state", "-q", ".state"], self.repo).stdout.strip()
-        if state == "MERGED":
+        state, _, base = _run(["gh", "pr", "view", task["pr"], "--json", "state,baseRefName", "-q",
+                               '.state + " " + .baseRefName'], self.repo).stdout.strip().partition(" ")
+        want = (task.get("run") or {}).get("base") or self.queue.get("base") or "main"
+        if state == "MERGED" and base != want:  # e.g. retargeted onto a stacked branch: not in WANT yet
+            self.stop_task(task, "blocked_owner", f"{task['pr']} was merged into {base}, not {want}; set the task"
+                           f" to merged in .loop/state.json once its change is in {want}")
+        elif state == "MERGED":
             task["state"] = "merged"
             self.note(task, "merged")
         elif state == "CLOSED":
