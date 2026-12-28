@@ -110,7 +110,7 @@ class LoopTests(unittest.TestCase):
         """Stands in for the background wait: it answers at once, unless the test holds it."""
         if not getattr(self, "hold_wait", False):
             code, reply = self.cocla(*args, env=env)
-            out.write_text(json.dumps({"code": code, "reply": reply}))
+            out.write_text(json.dumps({"request": args[3], "code": code, "reply": reply}))
         return os.getpid()
 
     def run_cmd(self, argv, cwd):
@@ -318,13 +318,32 @@ class LoopTests(unittest.TestCase):
         task = self.queue()["tasks"][0]
         self.assertEqual((task["state"], task["run"]["post"]["pid"]), ("running", os.getpid()))
         self.assertEqual(self.cocla.commands("wait"), [])
-        (self.repo / ".loop" / ".wait-t1.json").write_text(json.dumps(
-            {"code": 1, "reply": {"ok": False, "failure": {"cause": "timeout", "retryable": True}}}))
+        answer = self.repo / ".loop" / ".wait-t1.json"
+        answer.write_text(json.dumps({"request": "an-earlier-one", "code": 0, "reply": {"ok": True}}))
+        with patch("herdr_cocla.loop.process_instance", return_value=task["run"]["post"]["instance"]):
+            loop.run_once(self.repo)  # an earlier request's answer is not this one's
+        self.assertIn("post", self.queue()["tasks"][0]["run"])
+        answer.write_text(json.dumps({"request": task["run"]["request"], "code": 1,
+                                      "reply": {"ok": False, "failure": {"cause": "timeout", "retryable": True}}}))
         loop.run_once(self.repo)
         task = self.queue()["tasks"][0]
         self.assertNotIn("post", task["run"])
         self.assertEqual(task["history"][0]["cause"], "timeout")
-        self.assertFalse((self.repo / ".loop" / ".wait-t1.json").exists())
+
+    def test_a_still_running_answer_starts_the_next_wait(self):
+        loop.run_once(self.repo)
+        self.cocla.replies.append((3, {"ok": False, "state": "running"}, None))
+        loop.run_once(self.repo)  # answered "running"
+        self.assertNotIn("post", self.queue()["tasks"][0]["run"])
+        self.hold_wait = True
+        loop.run_once(self.repo)  # so the next pass asks again
+        task = self.queue()["tasks"][0]
+        self.assertEqual((task["state"], len(self.cocla.commands("wait"))), ("running", 1))
+        self.assertIn("post", task["run"])
+
+    def test_without_proc_a_live_pid_counts_as_running(self):
+        self.assertTrue(loop._alive({"pid": os.getpid(), "instance": None, "since": int(__import__("time").time())}))
+        self.assertFalse(loop._alive({"pid": os.getpid(), "instance": None, "since": 0}))
 
     def test_a_background_wait_that_died_without_a_result_goes_to_the_owner(self):
         loop.run_once(self.repo)
