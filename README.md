@@ -236,7 +236,10 @@ herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo 
   another attempt, perhaps by another worker, may succeed. Choosing that worker is up to you.
 - `herdr-cocla cancel REPO TARGET REQUEST_ID` withdraws a queued request or cancels its job.
 - `herdr-cocla jobs [--state S]` lists jobs with their duration (and Claude Code's rate
-  limits when observed). `herdr-cocla cleanup` also forgets finished workers and removes
+  limits when observed). A session you started yourself keeps its worker until you end it with
+  `herdr-cocla session stop NAME` (refused while it works); run it before removing the session's
+  worktree. `session start` and `cleanup` also stop idle workers whose directory is gone.
+  `herdr-cocla cleanup` also forgets finished workers and removes
   idle queue directories whose repository is gone or that are older than `retention_days`;
   `status` marks a missing repository. `submit` refuses a new worker beyond `max_live_workers` (default 8) live ones.
 - On `submit`/`wait`: `--protect PATTERN` fails the job if the worker changed or deleted an
@@ -330,6 +333,7 @@ herdr-cocla doctor
 herdr-cocla session start NAME [--agent claude|codex|muse] [--cwd PATH] [--model MODEL]
 herdr-cocla session list
 herdr-cocla session show NAME
+herdr-cocla session stop NAME
 herdr-cocla attach NAME
 herdr-cocla delegate --session NAME --mode consult|review|investigate --task TEXT
 herdr-cocla broker --directory PATH --repo PATH --session NAME

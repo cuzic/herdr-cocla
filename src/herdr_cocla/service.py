@@ -87,6 +87,10 @@ class CoclaService:
         agent: str = "claude",
     ) -> dict:
         spec = agent_spec(agent)
+        try:  # each new worker also ends the ones left in removed worktrees
+            self.stop_orphaned_sessions()
+        except (CoclaError, OSError):
+            pass
         with terminal_lock(self.root, "session_registry", wait_seconds=60):
             return self._start_session_locked(
                 name, cwd, model=model, reuse_existing=reuse_existing, observe=observe and spec.observable, agent=spec.name,
@@ -195,6 +199,35 @@ class CoclaService:
             if found:
                 self._save_sessions(sessions)
             return found
+
+    def stop_session(self, name: str) -> dict:
+        """End a session's worker and forget it; refused while a job is being sent or the worker works."""
+        record = self.session(name)
+        with terminal_lock(self.root, record["terminal"], wait_seconds=0):
+            if self._worker_state(record["terminal"]) == "working":
+                raise CoclaError("session_busy", f"session {name} is working; wait for its job or cancel it first")
+            try:
+                self.hc.kill(record["terminal"])
+            except CoclaError as exc:
+                if exc.details.get("hc_kind") not in {"not_found", "finished"}:
+                    raise
+            self.forget_session(name)
+        return {"ok": True, "stopped": name, "terminal": record["terminal"]}
+
+    def stop_orphaned_sessions(self) -> list[str]:
+        """Stop idle workers whose directory is gone (a client removed its worktree but not the session)."""
+        stopped = []
+        for name, record in self._sessions().items():
+            if Path(record["cwd"]).exists() or self._worker_state(record["terminal"]) != "idle":
+                continue
+            try:
+                self.stop_session(name)
+            except CoclaError as exc:
+                if exc.code != "session_busy":
+                    raise
+                continue
+            stopped.append(name)
+        return stopped
 
     def session_status(self, name: str) -> dict:
         record = self.session(name)
@@ -868,7 +901,9 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
             if modified < cutoff:
                 shutil.rmtree(directory)
                 removed.append(directory.name)
-        return {"ok": True, "removed": removed, "sessions_forgotten": self.forget_finished_sessions()}
+        stopped = self.stop_orphaned_sessions()
+        return {"ok": True, "removed": removed, "sessions_stopped": stopped,
+                "sessions_forgotten": self.forget_finished_sessions()}
 
 
 def _seconds_between(start, end) -> float | None:
