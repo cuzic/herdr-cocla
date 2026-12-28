@@ -499,7 +499,7 @@ class Driver:
     def background_wait(self, task: dict, args: list[str], spawn: bool = True) -> tuple[int | None, dict | None]:
         """An implement job's wait (with its verify and commit) runs outside the pass; (None, None) while it does."""
         run = task["run"]
-        out = self.repo / ".loop" / f".wait-{task['id']}.json"
+        out = self.repo / ".loop" / f".wait-{task['id']}-{run['request']}.json"  # one per request: an old child never writes over it
         if post := run.get("post"):
             try:
                 result = json.loads(out.read_text(encoding="utf-8"))
@@ -523,8 +523,12 @@ class Driver:
                 return 1, {"ok": False, "error": {"code": "cli_result_unknown", "message":
                                                   f"the background wait (pid {post['pid']}) ended without a result"
                                                   + (f": {log}" if log else "")}}
-        self.exclude_state()
-        out.unlink(missing_ok=True)
+        try:
+            self.exclude_state()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for stale in (self.repo / ".loop").glob(f".wait-{task['id']}-*"):
+            stale.unlink(missing_ok=True)
         try:
             pid = _spawn_wait(out, args, self.env(task))
         except OSError as exc:

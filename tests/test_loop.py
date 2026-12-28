@@ -318,7 +318,7 @@ class LoopTests(unittest.TestCase):
         task = self.queue()["tasks"][0]
         self.assertEqual((task["state"], task["run"]["post"]["pid"]), ("running", os.getpid()))
         self.assertEqual(self.cocla.commands("wait"), [])
-        answer = self.repo / ".loop" / ".wait-t1.json"
+        answer = self.repo / ".loop" / f".wait-t1-{task['run']['request']}.json"
         answer.write_text(json.dumps({"request": "an-earlier-one", "code": 0, "reply": {"ok": True}}))
         with patch("herdr_cocla.loop.process_instance", return_value=task["run"]["post"]["instance"]):
             loop.run_once(self.repo)  # an earlier request's answer is not this one's
