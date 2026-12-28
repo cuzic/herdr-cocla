@@ -237,8 +237,10 @@ herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo 
 - `herdr-cocla cancel REPO TARGET REQUEST_ID` withdraws a queued request or cancels its job.
 - `herdr-cocla jobs [--state S]` lists jobs with their duration (and Claude Code's rate
   limits when observed). A session you started yourself keeps its worker until you end it with
-  `herdr-cocla session stop NAME` (refused while it works); run it before removing the session's
-  worktree. `session start` and `cleanup` also stop idle workers whose directory is gone.
+  `herdr-cocla session stop NAME` (refused while it works, while one of its jobs may still
+  finish, and for a session a review queue serves); run it before removing the session's
+  worktree. `session start` and `cleanup` also stop idle workers whose directory is gone (an
+  unmounted directory counts as gone).
   `herdr-cocla cleanup` also forgets finished workers and removes
   idle queue directories whose repository is gone or that are older than `retention_days`;
   `status` marks a missing repository. `submit` refuses a new worker beyond `max_live_workers` (default 8) live ones.

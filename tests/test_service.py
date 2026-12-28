@@ -134,6 +134,39 @@ class ServiceTests(unittest.TestCase):
         self.fake.terminals[busy["terminal"]]["status"] = {"app": "claude-code", "state": "done"}
         self.assertEqual(self.service.cleanup()["sessions_stopped"], ["busy"])
 
+    def test_session_stop_refuses_a_pending_job_and_a_broker_session(self):
+        job = self.root / "jobs" / "00000000-0000-4000-8000-000000000003"
+        job.mkdir()
+        (job / "request.json").write_text(json.dumps({"job_id": job.name, "session": "reviewer", "state": "running"}))
+        with self.assertRaises(CoclaError) as raised:
+            self.service.stop_session("reviewer")
+        self.assertEqual((raised.exception.code, raised.exception.details["jobs"]), ("session_busy", [job.name]))
+        (job / "request.json").write_text(json.dumps({"job_id": job.name, "session": "reviewer", "state": "finished"}))
+        queue = self.root / "home" / "herdr-cocla-reviews" / "reviewer"
+        queue.mkdir(parents=True)
+        (queue / ".broker-binding.json").write_text("{}")
+        with patch.dict(os.environ, {"HOME": str(self.root / "home")}):
+            with self.assertRaises(CoclaError) as raised:
+                self.service.stop_session("reviewer")
+        self.assertEqual(raised.exception.code, "broker_session")
+
+    def test_the_sweep_leaves_a_renamed_worker_and_survives_hc_errors(self):
+        gone = self.root / "gone"
+        gone.mkdir()
+        old = self.service.start_session("old", gone)
+        gone.rmdir()
+        with self.assertRaises(CoclaError):  # the name now runs another worker
+            self.service.stop_session("old", orphan_terminal="t99")
+        self.assertEqual(self.fake.terminals[old["terminal"]]["state"], "live")
+
+        def fail(terminal):
+            raise CoclaError("hc_failed", "core restarting", details={"hc_kind": "unavailable"})
+
+        self.fake.kill = fail
+        self.service.start_session("next", self.root)  # a failing sweep does not stop the start
+        self.assertEqual(self.service.cleanup()["sessions_stopped"], [])
+        self.assertIn("old", [s["name"] for s in self.service.list_sessions()])
+
     def test_a_core_restart_during_the_send_stays_running(self):
         def restart(terminal, prompt, count):
             raise CoclaError("hc_failed", "the core is restarting",

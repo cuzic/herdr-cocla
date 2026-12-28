@@ -192,27 +192,64 @@ class CoclaService:
             raise CoclaError("session_not_found", f"unknown session: {name}")
         return record
 
-    def forget_session(self, name: str) -> bool:
+    def forget_session(self, name: str, *, terminal: str | None = None) -> bool:
+        """Drop NAME's registration; with TERMINAL, only while NAME still runs that terminal."""
         with terminal_lock(self.root, "session_registry", wait_seconds=60):
             sessions = self._sessions()
+            if terminal is not None and (sessions.get(name) or {}).get("terminal") != terminal:
+                return False
             found = sessions.pop(name, None) is not None
             if found:
                 self._save_sessions(sessions)
             return found
 
-    def stop_session(self, name: str) -> dict:
-        """End a session's worker and forget it; refused while a job is being sent or the worker works."""
+    def stop_session(self, name: str, *, orphan_terminal: str | None = None) -> dict:
+        """End a session's worker and forget it; refused while it works or a job may still finish.
+
+        With ORPHAN_TERMINAL (the sweep), only that terminal, and only while its directory is gone.
+        """
         record = self.session(name)
-        with terminal_lock(self.root, record["terminal"], wait_seconds=0):
-            if self._worker_state(record["terminal"]) == "working":
+        terminal = record["terminal"]
+        if orphan_terminal is not None and terminal != orphan_terminal:
+            raise CoclaError("session_changed", f"session {name} now runs another worker")
+        if orphan_terminal is None and (Path.home() / "herdr-cocla-reviews" / name / ".broker-binding.json").exists():
+            raise CoclaError("broker_session", f"a review queue serves session {name}; stop it with"
+                             " herdr-cocla stop REPO TARGET")
+        with terminal_lock(self.root, terminal, wait_seconds=0):
+            if orphan_terminal is not None and Path(record["cwd"]).exists():
+                raise CoclaError("session_changed", f"the directory of session {name} is back")
+            if self._worker_state(terminal) == "working":
                 raise CoclaError("session_busy", f"session {name} is working; wait for its job or cancel it first")
+            if orphan_terminal is None and (pending := self._pending_jobs(name)):
+                raise CoclaError("session_busy", f"job {pending[0]} of session {name} may still finish; check it"
+                                 " with herdr-cocla job recover first", details={"jobs": pending})
+            from .review import _end_leftovers, _worker_processes  # Muse's session host outlives hc kill
+
+            processes = _worker_processes(self.hc, terminal)
             try:
-                self.hc.kill(record["terminal"])
+                self.hc.kill(terminal)
             except CoclaError as exc:
                 if exc.details.get("hc_kind") not in {"not_found", "finished"}:
                     raise
-            self.forget_session(name)
-        return {"ok": True, "stopped": name, "terminal": record["terminal"]}
+            leftovers = _end_leftovers(processes)
+            self.forget_session(name, terminal=terminal)
+        reply = {"ok": True, "stopped": name, "terminal": terminal}
+        if leftovers:
+            reply["leftover_processes_ended"] = leftovers
+        return reply
+
+    def _pending_jobs(self, name: str) -> list[str]:
+        """Jobs of session NAME whose worker may still write a result."""
+        pending = []
+        for request_file in self.jobs.glob("*/request.json"):
+            try:
+                request = read_json(request_file)
+            except (CoclaError, OSError, ValueError):
+                continue
+            if request.get("session") == name and request.get("state") in {
+                    "running", "recovered_waiting", "interrupted_unknown"}:
+                pending.append(request.get("job_id"))
+        return pending
 
     def stop_orphaned_sessions(self) -> list[str]:
         """Stop idle workers whose directory is gone (a client removed its worktree but not the session)."""
@@ -221,11 +258,9 @@ class CoclaService:
             if Path(record["cwd"]).exists() or self._worker_state(record["terminal"]) != "idle":
                 continue
             try:
-                self.stop_session(name)
-            except CoclaError as exc:
-                if exc.code != "session_busy":
-                    raise
-                continue
+                self.stop_session(name, orphan_terminal=record["terminal"])
+            except (CoclaError, OSError):
+                continue  # busy, changed, or hc failed: the next sweep tries again
             stopped.append(name)
         return stopped
 
