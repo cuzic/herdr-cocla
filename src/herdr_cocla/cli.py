@@ -50,6 +50,9 @@ def _parser() -> argparse.ArgumentParser:
     json_option(session_sub.add_parser("list"))
     show = json_option(session_sub.add_parser("show"))
     show.add_argument("name")
+    stop_session = json_option(session_sub.add_parser(
+        "stop", help="end a session's worker and forget it (refused while it works)"))
+    stop_session.add_argument("name")
 
     attach = json_option(sub.add_parser("attach"))
     attach.add_argument("name")
@@ -449,6 +452,8 @@ def main(argv: list[str] | None = None) -> int:
                     )}
                 elif args.session_command == "list":
                     result = {"ok": True, "sessions": service.list_sessions()}
+                elif args.session_command == "stop":
+                    result = service.stop_session(args.name)
                 else:
                     result = {"ok": True, "session": service.session_status(args.name)}
             elif args.command == "attach":
