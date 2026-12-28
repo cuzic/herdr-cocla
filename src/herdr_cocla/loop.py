@@ -31,6 +31,7 @@ SAME_FAILURE_LIMIT = 3
 HOURLY_SUBMISSIONS = 12
 FAILED_IN_A_ROW = 5
 FALLBACK_CAUSES = {"rate_limit", "trust_prompt", "sandbox"}
+FEEDBACK_OUTPUT_CHARS = 8000  # a prompt must stay under the 100 000-character task limit
 SEND_BACK_CAUSES = {"verify", "policy"}
 NOT_DELIVERED_CAUSES = {"busy", "trust_prompt"}  # the worker never got the task: no attempt used
 NOT_DELIVERED_LIMIT = 8
@@ -356,7 +357,7 @@ class Driver:
         if not task.get("run") and _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                         self.repo).stdout:
             self.stop_task(task, "blocked_owner", f"branch {branch} exists but this task never ran; remove it,"
-                                 " or, to go on from it, set the task to todo keeping its \"run\" entry")
+                                 " or, to go on from it, add \"run\": {\"resume\": true} to the task")
             return
         _run(["git", "fetch", "-q", "origin"], self.repo)
         head = _run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], self.repo).stdout.strip()
@@ -683,7 +684,8 @@ class Driver:
         for entry in reply.get("verify") or []:
             if entry.get("exit_code") != 0:
                 how = "timed out" if entry.get("timed_out") else f"exited {entry.get('exit_code')}"
-                lines.append(f"`{entry.get('cmd')}` {how}; the end of its output:\n{entry.get('output_tail', '')}")
+                lines.append(f"`{entry.get('cmd')}` {how}; the end of its output:\n"
+                             f"{(entry.get('output_tail') or '(no output)')[-FEEDBACK_OUTPUT_CHARS:]}")
         return "Verification failed:\n" + "\n".join(lines) if lines else str(reply.get("post_steps_error"))
 
     @staticmethod
