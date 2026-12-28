@@ -1,5 +1,7 @@
 """herdr-cocla loop: the queue driver (ADR-0013), against a real Git repo and a scripted herdr-cocla."""
 import json
+import time
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -83,6 +85,7 @@ class LoopTests(unittest.TestCase):
         self.home = root / "home"
         (self.home / "handoffs").mkdir(parents=True)
         for target, value in (("herdr_cocla.loop._cli", self.cocla), ("herdr_cocla.loop._run", self.run_cmd),
+                              ("herdr_cocla.loop._spawn_wait", self.spawn_wait),
                               ("pathlib.Path.home", lambda: self.home)):
             self.enterContext(patch(target, value))
 
@@ -102,6 +105,13 @@ class LoopTests(unittest.TestCase):
     def queue(self):
         """The queue as the driver sees it: queue.json with state.json over it."""
         return loop.Driver(self.repo.resolve(), self.repo.resolve() / ".loop" / "queue.json").queue
+
+    def spawn_wait(self, out, args, env):
+        """Stands in for the background wait: it answers at once, unless the test holds it."""
+        if not getattr(self, "hold_wait", False):
+            code, reply = self.cocla(*args, env=env)
+            out.write_text(json.dumps({"code": code, "reply": reply}))
+        return os.getpid()
 
     def run_cmd(self, argv, cwd):
         if argv[0] == "gh":
@@ -300,6 +310,32 @@ class LoopTests(unittest.TestCase):
         loop.run_once(self.repo)
         self.assertEqual(self.queue()["tasks"][0]["state"], "merged")
 
+    def test_the_implement_wait_runs_outside_the_pass(self):
+        loop.run_once(self.repo)
+        self.hold_wait = True  # verify still queued: the pass does not wait for it
+        loop.run_once(self.repo)
+        loop.run_once(self.repo)  # still running: no second wait is started
+        task = self.queue()["tasks"][0]
+        self.assertEqual((task["state"], task["run"]["post"]["pid"]), ("running", os.getpid()))
+        self.assertEqual(self.cocla.commands("wait"), [])
+        (self.repo / ".loop" / ".wait-t1.json").write_text(json.dumps(
+            {"code": 1, "reply": {"ok": False, "failure": {"cause": "timeout", "retryable": True}}}))
+        loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertNotIn("post", task["run"])
+        self.assertEqual(task["history"][0]["cause"], "timeout")
+        self.assertFalse((self.repo / ".loop" / ".wait-t1.json").exists())
+
+    def test_a_background_wait_that_died_without_a_result_goes_to_the_owner(self):
+        loop.run_once(self.repo)
+        self.hold_wait = True
+        with patch("herdr_cocla.loop.process_instance", side_effect=["started", None]):
+            loop.run_once(self.repo)
+            loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertEqual(task["state"], "blocked_owner")
+        self.assertIn("ended without a result", task["reason"])
+
     def test_needs_input_blocks_on_the_owner(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "result": {"questions": ["Which API?"]},
@@ -479,3 +515,18 @@ class LoopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DetachedWaitTests(unittest.TestCase):
+    def test_the_detached_wait_writes_its_answer_after_this_process_moves_on(self):
+        with TemporaryDirectory() as temp, patch.dict(os.environ, {"INVOCATION_ID": ""}):
+            out = Path(temp) / "answer.json"
+            pid = loop._spawn_wait(out, ["--version"], None)
+            for _ in range(100):
+                if out.exists():
+                    break
+                time.sleep(0.1)
+            answer = json.loads(out.read_text())
+            self.assertNotEqual(pid, os.getpid())
+            self.assertIn("code", answer)
+            self.assertIsInstance(answer["reply"], dict)

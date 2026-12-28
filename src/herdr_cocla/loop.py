@@ -1,7 +1,8 @@
 """herdr-cocla loop REPO --once: one pass over REPO/.loop/queue.json (ADR-0013).
 
 The driver is a client of herdr-cocla: it calls submit, wait, cancel and stop, runs the
-task's verify itself (through wait's post-job steps), and opens pull requests. It never merges.
+task's verify itself (through wait's post-job steps, in a background process so a pass stays
+short), and opens pull requests. It never merges.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +24,7 @@ from .errors import CoclaError
 from .failures import classify
 from .poststeps import OUTPUT_TAIL_LINES, pattern_regex
 from .service import NAME_RE
+from .storage import process_instance
 
 MAX_ATTEMPTS = 8
 SAME_FAILURE_LIMIT = 3
@@ -116,6 +119,25 @@ def _cli(*args: str, env: dict | None = None) -> tuple[int, dict]:
         except ValueError:
             continue
     return child.returncode, {"ok": False, "error": {"code": "cli_result_unknown", "message": child.stderr[-2000:]}}
+
+
+def _spawn_wait(out: Path, args: list[str], env: dict | None) -> int:
+    """Start `herdr-cocla ARGS` detached from this pass; it writes {code, reply} to OUT. Returns its PID."""
+    argv = [sys.executable, "-P", "-c", "import sys; from herdr_cocla.loop import _wait_to_file;"
+            " _wait_to_file(sys.argv[1], sys.argv[2:])", str(out), *args]
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        # Under a oneshot unit, systemd ends the unit's processes when the pass ends: run it in its own scope.
+        # --expand-environment=no: a verify command or commit message may contain "$" (systemd 254+).
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", *argv]
+    return subprocess.Popen(argv, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid
+
+
+def _wait_to_file(out: str, args: list[str]) -> None:
+    code, reply = _cli(*args)
+    temporary = Path(out + ".tmp")
+    temporary.write_text(json.dumps({"code": code, "reply": reply}), encoding="utf-8")
+    os.replace(temporary, out)
 
 
 def _run(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -407,7 +429,12 @@ class Driver:
                 args += ["--verify", task["verify"]]
             args += ["--keep-tests", "--commit-message", f"{task['id']}: {self.title(task)}\n\nherdr-cocla loop,"
                      f" attempt {task['attempts']} by {run['wait_target']}."]
-        code, reply = _cli(*args, env=self.env(task))
+        if run["kind"] == "implement":  # verify may queue for an hour: never inside the pass
+            code, reply = self.background_wait(task, args)
+            if code is None:
+                return  # the wait runs in the background
+        else:
+            code, reply = _cli(*args, env=self.env(task))
         if code == 3:
             return  # still running
         if (reply.get("error") or {}).get("code") == "cli_result_unknown":  # e.g. killed mid-verify or mid-commit
@@ -434,6 +461,31 @@ class Driver:
             run.update(late_job=reply["job_id"], late_since=int(time.time()))
             return self.note(task, f"delivery of job {reply['job_id']} unknown; waiting for a late result")
         self.failed_attempt(task, reply.get("failure") or {"cause": "error", "retryable": True}, reply)
+
+    def background_wait(self, task: dict, args: list[str], spawn: bool = True) -> tuple[int | None, dict | None]:
+        """An implement job's wait (with its verify and commit) runs outside the pass; (None, None) while it does."""
+        run = task["run"]
+        out = self.repo / ".loop" / f".wait-{task['id']}.json"
+        if post := run.get("post"):
+            try:
+                result = json.loads(out.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = None
+            if isinstance(result, dict) and isinstance(result.get("reply"), dict):
+                out.unlink(missing_ok=True)
+                run.pop("post")
+                if result.get("code") != 3 or not spawn:
+                    return result.get("code"), result["reply"]
+            elif post.get("instance") and process_instance(post["pid"]) == post["instance"]:
+                return None, None  # still running
+            else:
+                run.pop("post")
+                return 1, {"ok": False, "error": {"code": "cli_result_unknown", "message":
+                                                  f"the background wait (pid {post['pid']}) ended without a result"}}
+        out.unlink(missing_ok=True)
+        pid = _spawn_wait(out, args, self.env(task))
+        run["post"] = {"pid": pid, "instance": process_instance(pid), "since": int(time.time())}
+        return self.background_wait(task, args, spawn=False) if out.exists() else (None, None)
 
     def late_result(self, task: dict) -> None:
         """Take a late result of a job whose delivery was unknown, or give up and retry."""
