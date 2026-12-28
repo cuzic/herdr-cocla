@@ -250,7 +250,10 @@ herdr-cocla wait "$PWD/.worktrees/proj-part-a" codex review-... --verify 'cargo 
   functions. `**` spans directories.
 - `submit --mode implement --continue-from JOB_ID` sends a follow-up (for example after
   `needs_input` or a failed verify) into the same worktree, which may still hold exactly
-  that job's uncommitted changes.
+  that job's uncommitted changes. Workers' answer directories (`.herdr-cocla-<job>/`) are
+  kept out of every Git check through `info/exclude`. When the worktree no longer holds
+  exactly those changes (`continue_mismatch`), `loop` resets it and sends a new implement
+  with the same feedback, without counting an attempt.
 - A worker still working when an implement job runs out of time is interrupted; the error
   says `worker_left_working`.
 

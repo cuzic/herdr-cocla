@@ -58,6 +58,7 @@
 - verify / policy（protect 違反など）:
   - 同じ AI に、失敗の出力または違反の一覧を添えて差し戻す。
   - Git の検査を通っていれば `--continue-from` で、変更を残したまま続けさせる。
+    作業ツリーがその job の検査のあとで変わっていて（遅れた書き込み、増えたファイルなど）`continue_mismatch` で断られたら、その変更は job のものと言えないので、作業ツリーを戻して指摘つきの新しい implement を送る。試行回数は増やさない（0.7.13）。以前は `failed` で止まっていた（ooxml-rs m1u5・m1u9）。worker の答えのディレクトリ `.herdr-cocla-<job>/`（timeout した job が残すことがある）は、`info/exclude` に入れて Git の検査から外す。
 - rate_limit / trust_prompt / sandbox → targets の次の AI に回す。
 - broker が死んで依頼を取り下げられなかったとき（ジョブが走ったかもしれない）は、二重実行を避けて blocked_owner にする。submit の応答が読めなかったときも同じ。
 - その他の retryable → 同じ AI でやり直す。
