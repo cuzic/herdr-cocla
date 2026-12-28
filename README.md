@@ -292,7 +292,8 @@ stacked PR): its dependents would start without its change. When a job's deliver
 driver waits up to two hours for the worker's late result and, if it completed, asks the same
 worker to finish from it rather than starting over. Both are written to `.loop/owner-inbox.md` and sent to `$HERDR_LOOP_NOTIFY`
 (a command; the message is its last argument). Set the task's `state` back to `todo` in
-`.loop/state.json` to retry it.
+`.loop/state.json` to retry it; keep its `run` entry. The retry resets the worktree to the
+branch, so commit to `loop-<id>` first any uncommitted work you want to keep.
 `.loop/STOP` or `~/handoffs/STOP` stops new submissions, at most 12 go out an hour
 (`max_per_hour`), and five failed tasks in a row set `halted` in `.loop/state.json` until you
 remove it. See [ADR-0013](docs/adr/0013-loop-driver.md).

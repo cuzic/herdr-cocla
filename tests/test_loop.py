@@ -239,18 +239,18 @@ class LoopTests(unittest.TestCase):
     def test_failed_verify_goes_back_to_the_same_worker_on_its_changes(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "job_id": "j1", "result": {"git_check": {"ok": True}},
-                                       "verify": [{"command": "true", "exit_code": 1, "output": "boom"}],
+                                       "verify": [{"cmd": "make check", "exit_code": 1, "output_tail": "boom"}],
                                        "failure": {"cause": "verify", "retryable": True}}, None))
         loop.run_once(self.repo)
         again = self.cocla.commands("submit")[-1]
         self.assertEqual(again[2], "muse")
         self.assertEqual(again[again.index("--continue-from") + 1], "j1")
-        self.assertIn("boom", again[-1])
+        self.assertIn("`make check` exited 1; the end of its output:\nboom", again[-1])
 
     def test_a_refused_continuation_starts_over_with_the_feedback_and_no_extra_attempt(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((1, {"ok": False, "job_id": "j1", "result": {"git_check": {"ok": True}},
-                                       "verify": [{"command": "true", "exit_code": 1, "output": "boom"}],
+                                       "verify": [{"cmd": "make check", "exit_code": 1, "output_tail": "boom"}],
                                        "failure": {"cause": "verify", "retryable": True}}, None))
         self.cocla.submit_errors = ["continue_mismatch"]
         loop.run_once(self.repo)
