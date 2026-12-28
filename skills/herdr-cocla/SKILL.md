@@ -89,6 +89,13 @@ Running several workers at once (when you lead a larger task):
    --remove-worktree` (keeps the branch; refuses a worktree with changes). Workers and
    brokers otherwise keep running, and `git worktree remove` alone does not stop them.
 
+If you started a session yourself (`herdr-cocla session start NAME` then
+`herdr-cocla delegate --session NAME`), end it with `herdr-cocla session stop NAME` once you
+are done with it, and before you remove its directory. Workers otherwise stay alive and
+idle; each holds resources (inotify instances) until stopped. If `session stop` reports a
+job that may still finish, collect it (`herdr-cocla job recover JOB_ID`) or give it up
+(`herdr-cocla job cancel JOB_ID`) first. Prefer `submit` and `stop` above, which handle this.
+
 Use `--worktree` for every implement part rather than worktrees made elsewhere: those
 stop at Codex's trust prompt (`not_sent` / `agent_status_unavailable`). Never send two
 implement jobs to one worktree; the second fails with `worktree_busy`.
