@@ -108,7 +108,7 @@ class LoopTests(unittest.TestCase):
             if "--body-file" in argv:
                 argv = [*argv, Path(argv[argv.index("--body-file") + 1]).read_text()]
             self.gh.append(argv)
-            out = "https://example.invalid/pr/1\n" if argv[2] == "create" else "OPEN\n"
+            out = "https://example.invalid/pr/1\n" if argv[2] == "create" else getattr(self, "pr_view", "OPEN main\n")
             return subprocess.CompletedProcess(argv, 0, out, "")
         return subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
 
@@ -286,6 +286,19 @@ class LoopTests(unittest.TestCase):
                                        "failure": {"cause": "busy", "retryable": True}}, None))
         loop.run_once(self.repo)
         self.assertEqual(self.queue()["tasks"][0]["attempts"], 2)
+
+    def test_a_pr_merged_into_another_base_is_not_merged(self):
+        self.write_queue([self.task("t1", state="pr_open", pr="https://example.invalid/pr/1",
+                                    run={"base": "main"})])
+        self.pr_view = "MERGED impl/stack\n"
+        loop.run_once(self.repo)
+        task = self.queue()["tasks"][0]
+        self.assertEqual(task["state"], "blocked_owner")
+        self.assertIn("merged into impl/stack, not main", task["reason"])
+        self.pr_view = "MERGED main\n"
+        self.write_queue([self.task("t1", state="pr_open", pr="https://example.invalid/pr/1", run={"base": "main"})])
+        loop.run_once(self.repo)
+        self.assertEqual(self.queue()["tasks"][0]["state"], "merged")
 
     def test_needs_input_blocks_on_the_owner(self):
         loop.run_once(self.repo)

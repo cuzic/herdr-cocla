@@ -103,6 +103,7 @@
 - protect の意味（オーナー側の解釈）: 既存の追跡ファイルを変更・削除したら違反で、新規ファイルは可。ADR-0012 の `--protect` がこの意味なので、文章で書く必要はない。`crates/*/tests/**` のように書けばよい。
 
 - 届かなかったジョブ（0.7.9）: busy・not_ready・trust_prompt は worker がタスクを受け取っていないので試行回数に数えず、`run.not_delivered` に数える。1 回の実行で 8 回になるか、全ターゲットが受け取らずに終わったら、`failed` ではなくオーナーに回す（`blocked_owner`）。worker 自身の result が付いた失敗は届いているので数える。新しく起動した worker に hc が何も打てなかったとき（`hc send` が `unavailable` で、ヒントが "nothing was typed"。起動中や起動時のダイアログ）は、ジョブを `not_sent` / `not_ready` にし、broker の再試行に任せる。同じ `unavailable` でも core の再起動は打ったあとのことがあるので、これまでどおり配送不明（`interrupted_unknown`）とする。以前は running のまま `interrupted_unknown` になり、レビューが毎回タイムアウトしていた（ooxml-rs f700）。
+- マージ先の確認（0.7.10）: PR が `merged` になるのは、マージ先（baseRefName）がタスクの base のときだけ。積み上げ PR を別のブランチにマージすると、依存タスクがその変更を含まない base から始まってしまう（ooxml-rs m1u3 / #708）。別のブランチにマージされた PR は `blocked_owner` にし、変更が base に入った時点でオーナーが `merged` にする。
 
 ## Consequences
 
