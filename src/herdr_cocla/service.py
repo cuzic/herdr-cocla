@@ -212,7 +212,7 @@ class CoclaService:
         terminal = record["terminal"]
         if orphan_terminal is not None and terminal != orphan_terminal:
             raise CoclaError("session_changed", f"session {name} now runs another worker")
-        if orphan_terminal is None and (Path.home() / "herdr-cocla-reviews" / name / ".broker-binding.json").exists():
+        if orphan_terminal is None and self._broker_serves(name):
             raise CoclaError("broker_session", f"a review queue serves session {name}; stop it with"
                              " herdr-cocla stop REPO TARGET")
         with terminal_lock(self.root, terminal, wait_seconds=0):
@@ -220,9 +220,10 @@ class CoclaService:
                 raise CoclaError("session_changed", f"the directory of session {name} is back")
             if self._worker_state(terminal) == "working":
                 raise CoclaError("session_busy", f"session {name} is working; wait for its job or cancel it first")
-            if orphan_terminal is None and (pending := self._pending_jobs(name)):
-                raise CoclaError("session_busy", f"job {pending[0]} of session {name} may still finish; check it"
-                                 " with herdr-cocla job recover first", details={"jobs": pending})
+            if orphan_terminal is None and (pending := self._pending_jobs(name, terminal)):
+                raise CoclaError("session_busy", f"job {pending[0]} of session {name} may still finish; check it with"
+                                 f" herdr-cocla job recover {pending[0]}, or give it up with herdr-cocla job cancel"
+                                 f" {pending[0]}", details={"jobs": pending})
             from .review import _end_leftovers, _worker_processes  # Muse's session host outlives hc kill
 
             processes = _worker_processes(self.hc, terminal)
@@ -238,15 +239,24 @@ class CoclaService:
             reply["leftover_processes_ended"] = leftovers
         return reply
 
-    def _pending_jobs(self, name: str) -> list[str]:
-        """Jobs of session NAME whose worker may still write a result."""
+    @staticmethod
+    def _broker_serves(name: str) -> bool:
+        """A review queue under ~/herdr-cocla-reviews whose broker has not stopped serves session NAME."""
+        try:
+            binding = read_json(Path.home() / "herdr-cocla-reviews" / name / ".broker-binding.json")
+        except (CoclaError, OSError, ValueError):
+            return False
+        return binding.get("session", name) == name and binding.get("state") != "stopped"
+
+    def _pending_jobs(self, name: str, terminal: str) -> list[str]:
+        """Jobs of session NAME's current worker that may still write a result."""
         pending = []
         for request_file in self.jobs.glob("*/request.json"):
             try:
                 request = read_json(request_file)
             except (CoclaError, OSError, ValueError):
                 continue
-            if request.get("session") == name and request.get("state") in {
+            if request.get("session") == name and request.get("terminal") == terminal and request.get("state") in {
                     "running", "recovered_waiting", "interrupted_unknown"}:
                 pending.append(request.get("job_id"))
         return pending

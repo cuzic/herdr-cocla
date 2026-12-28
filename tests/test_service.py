@@ -137,18 +137,24 @@ class ServiceTests(unittest.TestCase):
     def test_session_stop_refuses_a_pending_job_and_a_broker_session(self):
         job = self.root / "jobs" / "00000000-0000-4000-8000-000000000003"
         job.mkdir()
-        (job / "request.json").write_text(json.dumps({"job_id": job.name, "session": "reviewer", "state": "running"}))
+        terminal = self.session["terminal"]
+        (job / "request.json").write_text(json.dumps({"job_id": job.name, "session": "reviewer", "terminal": terminal,
+                                                      "state": "running"}))
         with self.assertRaises(CoclaError) as raised:
             self.service.stop_session("reviewer")
         self.assertEqual((raised.exception.code, raised.exception.details["jobs"]), ("session_busy", [job.name]))
         (job / "request.json").write_text(json.dumps({"job_id": job.name, "session": "reviewer", "state": "finished"}))
         queue = self.root / "home" / "herdr-cocla-reviews" / "reviewer"
         queue.mkdir(parents=True)
-        (queue / ".broker-binding.json").write_text("{}")
+        (queue / ".broker-binding.json").write_text(json.dumps({"session": "reviewer"}))
         with patch.dict(os.environ, {"HOME": str(self.root / "home")}):
             with self.assertRaises(CoclaError) as raised:
                 self.service.stop_session("reviewer")
-        self.assertEqual(raised.exception.code, "broker_session")
+            self.assertEqual(raised.exception.code, "broker_session")
+            (queue / ".broker-binding.json").write_text(json.dumps({"session": "reviewer", "state": "stopped"}))
+            (job / "request.json").write_text(json.dumps({"job_id": job.name, "session": "reviewer", "terminal": "t0",
+                                                          "state": "interrupted_unknown"}))  # an earlier worker's
+            self.assertEqual(self.service.stop_session("reviewer")["stopped"], "reviewer")
 
     def test_the_sweep_leaves_a_renamed_worker_and_survives_hc_errors(self):
         gone = self.root / "gone"
