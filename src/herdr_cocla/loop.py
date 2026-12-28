@@ -355,7 +355,8 @@ class Driver:
         branch = f"loop-{task['id']}"
         if not task.get("run") and _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                         self.repo).stdout:
-            self.stop_task(task, "blocked_owner", f"branch {branch} exists but this task never ran; remove it")
+            self.stop_task(task, "blocked_owner", f"branch {branch} exists but this task never ran; remove it,"
+                                 " or, to go on from it, set the task to todo keeping its \"run\" entry")
             return
         _run(["git", "fetch", "-q", "origin"], self.repo)
         head = _run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], self.repo).stdout.strip()
@@ -681,7 +682,8 @@ class Driver:
         lines = []
         for entry in reply.get("verify") or []:
             if entry.get("exit_code") != 0:
-                lines.append(f"`{entry.get('command')}` exited {entry.get('exit_code')}:\n{entry.get('output', '')}")
+                how = "timed out" if entry.get("timed_out") else f"exited {entry.get('exit_code')}"
+                lines.append(f"`{entry.get('cmd')}` {how}; the end of its output:\n{entry.get('output_tail', '')}")
         return "Verification failed:\n" + "\n".join(lines) if lines else str(reply.get("post_steps_error"))
 
     @staticmethod

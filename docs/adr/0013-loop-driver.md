@@ -74,7 +74,7 @@
   - worktree は調べられるように残す。
   - `.loop/owner-inbox.md` に追記する。
   - `HERDR_LOOP_NOTIFY` を通知する。
-- 再開するときは、オーナーが state を todo に戻す。
+- 再開するときは、オーナーが state を todo に戻す。`run` は消さない（消すと、残っている `loop-<id>` ブランチを知らないものとして `blocked_owner` にする）。再開すると作業ツリーはブランチの状態に戻るので、残したい途中の変更は先に `loop-<id>` に commit しておく。
 
 停止条件:
 
