@@ -346,6 +346,21 @@ class LoopTests(unittest.TestCase):
         self.assertNotIn("post", task["run"])
         self.assertEqual(task["history"][0]["cause"], "timeout")
 
+    def test_a_task_set_back_to_todo_starts_only_after_its_earlier_wait_ended(self):
+        loop.run_once(self.repo)
+        self.hold_wait = True
+        loop.run_once(self.repo)  # the background wait is running
+        state_file = self.repo / ".loop" / "state.json"
+        state = json.loads(state_file.read_text())
+        state["tasks"]["t1"]["state"] = "todo"  # the owner sets it back meanwhile
+        state_file.write_text(json.dumps(state))
+        submits = len(self.cocla.commands("submit"))
+        loop.run_once(self.repo)
+        self.assertEqual((self.queue()["tasks"][0]["state"], len(self.cocla.commands("submit"))), ("todo", submits))
+        with patch("herdr_cocla.loop.process_instance", return_value=None), patch("os.kill", side_effect=ProcessLookupError):
+            loop.run_once(self.repo)  # the wait has ended
+        self.assertEqual(len(self.cocla.commands("submit")), submits + 1)
+
     def test_a_still_running_answer_starts_the_next_wait(self):
         loop.run_once(self.repo)
         self.cocla.replies.append((3, {"ok": False, "state": "running"}, None))

@@ -353,6 +353,11 @@ class Driver:
     def start(self, task: dict) -> None:
         if problem := self.problem(task):
             return self.stop_task(task, "blocked_owner", problem)
+        old = task.get("run") if isinstance(task.get("run"), dict) else {}
+        if old.get("post") and _alive(old["post"]):
+            # A task set back to todo while its background wait still runs: that wait may still
+            # verify and commit in the worktree. Start once it has ended.
+            return self.note(task, f"waiting for the earlier wait (pid {old['post'].get('pid')}) to end before starting")
         branch = f"loop-{task['id']}"
         if not task.get("run") and _run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
                                         self.repo).stdout:
