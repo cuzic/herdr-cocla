@@ -32,6 +32,9 @@ class AgentSpec:
     # Arguments that keep startup dialogs that need no decision (an update notice) off a worker;
     # skipped when the worker args already name the same key.
     quiet_args: tuple[str, ...] = ()
+    # Whether the worker's directories are trusted for this run by a config override (Codex has
+    # no trust flag); unlike Muse's --trust-workspace it needs the directories, so the service adds it.
+    trust_by_config: bool = False
 
 
 AGENTS: dict[str, AgentSpec] = {
@@ -40,7 +43,7 @@ AGENTS: dict[str, AgentSpec] = {
     ),
     "codex": AgentSpec(
         "codex", "Codex", "codex", "codex_command", "codex_worker_args", writable_dir_flag="--add-dir",
-        quiet_args=("-c", "check_for_update_on_startup=false"),
+        quiet_args=("-c", "check_for_update_on_startup=false"), trust_by_config=True,
     ),
     "muse": AgentSpec(
         "muse", "Muse Code", "muse", "muse_command", "muse_worker_args", trust_args=("--trust-workspace",),

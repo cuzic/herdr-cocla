@@ -193,6 +193,9 @@ class HcClient:
     def send(self, terminal: str, message: str) -> dict:
         return self._run(["send", "--json", terminal, message], timeout=5)
 
+    def keys(self, terminal: str, *keys: str) -> dict:
+        return self._run(["keys", terminal, *keys], timeout=5)
+
     def attach(self, terminal: str) -> None:
         self._run(["attach", terminal], capture=False, timeout=7 * 24 * 3600)
 

@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+import tomllib
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -62,6 +63,69 @@ def _codex_sandbox(args: list[str]) -> str | None:
         if arg.startswith("--sandbox="):
             return arg.split("=", 1)[1]
     return None
+
+
+def _toml_value(value) -> str | None:
+    # Scalars only: arrays, dates and nested tables are dropped for that run (Codex's project
+    # entries hold only trust_level today).
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)  # TOML refuses \ud83d-style surrogate escapes
+    return None
+
+
+def _codex_trust(cwd: Path, config: Path | None = None) -> str | None:
+    """`projects=...` trusting CWD and its main checkout for this run only (Codex resolves a
+    worktree's trust to the repository root); nothing is written to the owner's config. The
+    override replaces the whole table for that run: the owner's entries for these directories
+    and their parents are carried over, and one marked anything but trusted means no override
+    at all (None)."""
+    dirs = [Path(cwd).resolve()]
+    try:
+        dirs.append(gitguard.main_checkout(Path(cwd)))
+    except CoclaError:
+        pass  # not a git checkout: the directory itself is enough
+    path = config or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        projects = tomllib.loads(path.read_text(encoding="utf-8")).get("projects", {})
+    except FileNotFoundError:
+        projects = {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None  # cannot see the owner's choices: do not override them
+    if not isinstance(projects, dict):
+        return None
+    # Only entries for these directories or their parents can bear on this run; the rest would
+    # only grow one argument toward Linux's 128 KiB limit. Keys are compared resolved, so an
+    # entry written through a symlink still counts.
+    ancestors = {a for d in dirs for a in (d, *d.parents)}
+    tables = {}
+    for key, value in projects.items():
+        if isinstance(value, dict) and Path(key).expanduser().resolve() in ancestors:
+            if value.get("trust_level", "trusted") != "trusted":
+                return None
+            tables[key] = dict(value)
+    for d in dict.fromkeys(str(d) for d in dirs):
+        tables.setdefault(d, {})["trust_level"] = "trusted"
+    entries = []
+    for key, value in tables.items():
+        fields = [f"{name}={v}" for name, raw in value.items() if (v := _toml_value(raw)) is not None]
+        entries.append(f"{json.dumps(key, ensure_ascii=False)}={{{', '.join(fields)}}}")
+    return f"projects={{{', '.join(entries)}}}"
+
+
+def _names_projects(arg: str) -> bool:
+    """Whether ARG sets Codex's projects table: projects=..., -cprojects=..., --config=projects=..."""
+    for prefix in ("--config=", "-c"):
+        if arg.startswith(prefix):
+            return arg.removeprefix(prefix).startswith("projects")
+    return arg.startswith("projects")
+
+
+# Muse Code's startup dialog for plugin hooks that are new or changed since the owner approved them.
+MUSE_HOOK_DIALOG = ("Review plugin hooks", "Continue without trusting")
 
 
 class CoclaService:
@@ -144,6 +208,9 @@ class CoclaService:
                 extra_args.extend(["--sandbox", "workspace-write"])
             extra_args.extend([spec.writable_dir_flag, str(self.jobs)])
         extra_args.extend(arg for arg in spec.trust_args if arg not in extra_args)
+        if spec.trust_by_config and not any(_names_projects(arg) for arg in extra_args):
+            if trust := _codex_trust(cwd):
+                extra_args.extend(["-c", trust])
         if spec.quiet_args and not any(spec.quiet_args[-1].split("=")[0] in arg for arg in extra_args):
             extra_args.extend(spec.quiet_args)
         if observe:
@@ -287,6 +354,30 @@ class CoclaService:
         except ValueError as exc:
             raise CoclaError("invalid_job_id", "job ID must be a UUID") from exc
         return self.jobs / canonical
+
+    def _decline_muse_hooks(self, terminal: str, wait: float = 10) -> bool:
+        """Answer Muse Code's plugin-hook dialog with Esc (continue without trusting) and wait for
+        the worker to settle. Declining is the safe answer: hooks stay off, and trusting them stays
+        the owner's call (`muse plugins approve`). Only the screen's last lines count, where the
+        dialog sits, so earlier output that quotes it does not."""
+        try:
+            lines = [line for line in str(self.hc.read(terminal).get("text", "")).splitlines() if line.strip()]
+        except CoclaError:
+            return False
+        tail = "\n".join(lines[-12:])
+        if not all(marker in tail for marker in MUSE_HOOK_DIALOG):
+            return False
+        try:
+            self.hc.keys(terminal, "esc")
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                status = self.hc.get(terminal).get("status")
+                if (status.get("state") if isinstance(status, dict) else status) in {"idle", "done"}:
+                    break
+                time.sleep(0.5)
+        except CoclaError:
+            pass  # the caller reads the status again and fails closed if it is still missing
+        return True
 
     def _core_generation(self) -> dict:
         status = self.hc.server_status()
@@ -631,6 +722,10 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                     "agent_mismatch", f"session {session_name} expected {spec.display}, but the terminal runs {app}",
                     details={"job_id": job_id, "terminal": terminal},
                 )
+            if not semantic_state and spec.name == "muse" and self._decline_muse_hooks(terminal):
+                terminal_state = self.hc.get(terminal)
+                semantic = terminal_state.get("status")
+                semantic_state = semantic.get("state") if isinstance(semantic, dict) else semantic
             if semantic_state not in {"idle", "done"}:
                 message = f"{spec.display} terminal must report idle or done, got {semantic_state or 'unknown'}"
                 if not semantic_state:
