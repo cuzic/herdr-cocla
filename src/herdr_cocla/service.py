@@ -66,6 +66,8 @@ def _codex_sandbox(args: list[str]) -> str | None:
 
 
 def _toml_value(value) -> str | None:
+    # Scalars only: arrays, dates and nested tables are dropped for that run (Codex's project
+    # entries hold only trust_level today).
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
@@ -78,8 +80,9 @@ def _toml_value(value) -> str | None:
 def _codex_trust(cwd: Path, config: Path | None = None) -> str | None:
     """`projects=...` trusting CWD and its main checkout for this run only (Codex resolves a
     worktree's trust to the repository root); nothing is written to the owner's config. The
-    override replaces the whole table, so the owner's entries are carried over, and a directory
-    the owner marked anything but trusted gets no override at all (None)."""
+    override replaces the whole table for that run: the owner's entries for these directories
+    and their parents are carried over, and one marked anything but trusted means no override
+    at all (None)."""
     dirs = [Path(cwd).resolve()]
     try:
         dirs.append(gitguard.main_checkout(Path(cwd)))
@@ -94,11 +97,17 @@ def _codex_trust(cwd: Path, config: Path | None = None) -> str | None:
         return None  # cannot see the owner's choices: do not override them
     if not isinstance(projects, dict):
         return None
-    tables = {key: dict(value) for key, value in projects.items() if isinstance(value, dict)}
+    # Only entries for these directories or their parents can bear on this run; the rest would
+    # only grow one argument toward Linux's 128 KiB limit. Keys are compared resolved, so an
+    # entry written through a symlink still counts.
+    ancestors = {a for d in dirs for a in (d, *d.parents)}
+    tables = {}
+    for key, value in projects.items():
+        if isinstance(value, dict) and Path(key).expanduser().resolve() in ancestors:
+            if value.get("trust_level", "trusted") != "trusted":
+                return None
+            tables[key] = dict(value)
     for d in dict.fromkeys(str(d) for d in dirs):
-        level = tables.get(d, {}).get("trust_level")
-        if level is not None and level != "trusted":
-            return None
         tables.setdefault(d, {})["trust_level"] = "trusted"
     entries = []
     for key, value in tables.items():

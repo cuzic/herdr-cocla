@@ -294,7 +294,20 @@ class ServiceTests(unittest.TestCase):
             folder.mkdir()
             projects = tomllib.loads(_codex_trust(folder, config))["projects"]
             self.assertEqual(projects[str(folder.resolve())], {"trust_level": "trusted"})
-            self.assertEqual(projects["/elsewhere"], {"trust_level": "trusted"})
+            self.assertNotIn("/elsewhere", projects)  # unrelated entries stay out of the argument
+
+    def test_codex_parent_and_symlinked_entries_count(self):
+        config = self.root / "codex-home" / "config.toml"
+        config.parent.mkdir()
+        child = self.root / "parent" / "child"
+        child.mkdir(parents=True)
+        config.write_text(f'[projects.{json.dumps(str(self.root.resolve() / "parent"))}]\ntrust_level = "trusted"\n')
+        projects = tomllib.loads(_codex_trust(child, config))["projects"]
+        self.assertEqual(set(projects), {str(self.root.resolve() / "parent"), str(child.resolve())})
+        link = self.root / "link"
+        link.symlink_to(child)
+        config.write_text(f'[projects.{json.dumps(str(link))}]\ntrust_level = "untrusted"\n')
+        self.assertIsNone(_codex_trust(child, config))
 
     @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
     def test_codex_directory_the_owner_did_not_trust_gets_no_override(self, which):
