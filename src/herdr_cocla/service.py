@@ -64,6 +64,22 @@ def _codex_sandbox(args: list[str]) -> str | None:
     return None
 
 
+def _codex_trust(cwd: Path) -> str:
+    """`projects=...` trusting CWD and its main checkout for this run only (Codex resolves a
+    worktree's trust to the repository root); nothing is written to the owner's config."""
+    dirs = [Path(cwd).resolve()]
+    try:
+        dirs.append(gitguard.main_checkout(Path(cwd)))
+    except CoclaError:
+        pass  # not a git checkout: the directory itself is enough
+    tables = ", ".join(f'{json.dumps(str(d))}={{trust_level="trusted"}}' for d in dict.fromkeys(dirs))
+    return f"projects={{{tables}}}"
+
+
+# Muse Code's startup dialog for plugin hooks that are new or changed since the owner approved them.
+MUSE_HOOK_DIALOG = ("Review plugin hooks", "Continue without trusting")
+
+
 class CoclaService:
     def __init__(self, root: Path, config: Config, hc: HcClient | None = None):
         self.root = ensure_private_dir(root)
@@ -144,6 +160,8 @@ class CoclaService:
                 extra_args.extend(["--sandbox", "workspace-write"])
             extra_args.extend([spec.writable_dir_flag, str(self.jobs)])
         extra_args.extend(arg for arg in spec.trust_args if arg not in extra_args)
+        if spec.trust_by_config and not any(arg.startswith("projects") for arg in extra_args):
+            extra_args.extend(["-c", _codex_trust(cwd)])
         if spec.quiet_args and not any(spec.quiet_args[-1].split("=")[0] in arg for arg in extra_args):
             extra_args.extend(spec.quiet_args)
         if observe:
@@ -287,6 +305,25 @@ class CoclaService:
         except ValueError as exc:
             raise CoclaError("invalid_job_id", "job ID must be a UUID") from exc
         return self.jobs / canonical
+
+    def _decline_muse_hooks(self, terminal: str, wait: float = 10) -> bool:
+        """Answer Muse Code's plugin-hook dialog with Esc (continue without trusting) and wait for
+        the worker to settle. Declining is the safe answer: hooks stay off, and trusting them stays
+        the owner's call (`muse plugins approve`)."""
+        try:
+            text = str(self.hc.read(terminal).get("text", ""))[-2000:]
+        except CoclaError:
+            return False
+        if not all(marker in text for marker in MUSE_HOOK_DIALOG):
+            return False
+        self.hc.keys(terminal, "esc")
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            status = self.hc.get(terminal).get("status")
+            if (status.get("state") if isinstance(status, dict) else status) in {"idle", "done"}:
+                break
+            time.sleep(0.5)
+        return True
 
     def _core_generation(self) -> dict:
         status = self.hc.server_status()
@@ -631,6 +668,10 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                     "agent_mismatch", f"session {session_name} expected {spec.display}, but the terminal runs {app}",
                     details={"job_id": job_id, "terminal": terminal},
                 )
+            if not semantic_state and spec.name == "muse" and self._decline_muse_hooks(terminal):
+                terminal_state = self.hc.get(terminal)
+                semantic = terminal_state.get("status")
+                semantic_state = semantic.get("state") if isinstance(semantic, dict) else semantic
             if semantic_state not in {"idle", "done"}:
                 message = f"{spec.display} terminal must report idle or done, got {semantic_state or 'unknown'}"
                 if not semantic_state:

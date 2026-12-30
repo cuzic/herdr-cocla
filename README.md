@@ -102,10 +102,13 @@ Notes:
   (saved command-prefix rules go in its `sandbox_escalation_prefixes`). herdr-cocla never
   writes this approval itself. Workers in `--worktree` worktrees do not add approvals:
   the client keeps running in its own workspace.
-- First start of a worker in a repository may show an update or workspace trust
-  dialog (Muse Code workers skip the trust dialog: they start with
-  `--trust-workspace`, which trusts the directory for that run without saving it).
-  The request then stays pending. Answer the dialog with
+- Workers skip the workspace trust dialog for that run without saving the trust: Muse Code
+  starts with `--trust-workspace`, Codex with `-c projects={"<dir>"={trust_level="trusted"}, ...}`
+  naming the worker's directory and its repository's main checkout (`codex_worker_args`
+  naming `projects` wins). Muse Code's "Review plugin hooks" dialog, shown after a plugin's
+  hooks are new or changed, is answered with Esc (continue without trusting): the hooks stay
+  off in that worker, and trusting them stays your call (`muse plugins approve`).
+- Any other startup dialog (an update notice, a sign-in) leaves the request pending. Answer the dialog with
   `herdr-cocla attach SESSION` (the session name is printed by `submit`); the broker
   sends the request once the worker reports `idle` or `done`.
 - `launch --worker-model MODEL` or `serve --worker-model MODEL` sets the model of a
@@ -117,7 +120,7 @@ Notes:
   sandbox, `--sandbox workspace-write`. `--sandbox read-only` is refused because
   Codex then exits on `--add-dir`. It also adds `-c check_for_update_on_startup=false`, so an
   update notice does not stop a worker at startup; `codex_worker_args` naming that key wins.
-  Dialogs that need the owner's decision, such as "Hooks need review", are never answered:
+  Other dialogs that need the owner's decision, such as "Hooks need review", are never answered:
   the job fails with `trust_prompt`, and the loop writes the worker's screen to
   `.loop/owner-inbox.md` and moves on to the next target.
 - Muse Code writes `result.json` through its own approval policy. If it asks for
