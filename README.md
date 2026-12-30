@@ -104,7 +104,9 @@ Notes:
   the client keeps running in its own workspace.
 - Workers skip the workspace trust dialog for that run without saving the trust: Muse Code
   starts with `--trust-workspace`, Codex with `-c projects={"<dir>"={trust_level="trusted"}, ...}`
-  naming the worker's directory and its repository's main checkout (`codex_worker_args`
+  naming the worker's directory and its repository's main checkout. The override replaces
+  the whole table for that run, so the entries of `~/.codex/config.toml` are carried over, and
+  a directory you marked anything but `trusted` there gets no override (`codex_worker_args`
   naming `projects` wins). Muse Code's "Review plugin hooks" dialog, shown after a plugin's
   hooks are new or changed, is answered with Esc (continue without trusting): the hooks stay
   off in that worker, and trusting them stays your call (`muse plugins approve`).

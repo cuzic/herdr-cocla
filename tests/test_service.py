@@ -16,7 +16,7 @@ import subprocess
 
 from herdr_cocla.config import Config
 from herdr_cocla.errors import CoclaError
-from herdr_cocla.service import CoclaService
+from herdr_cocla.service import _codex_trust, CoclaService
 from herdr_cocla.service import doctor
 from herdr_cocla.storage import atomic_json, terminal_lock
 
@@ -80,8 +80,11 @@ class ServiceTests(unittest.TestCase):
         self.fake = FakeHc()
         self.service = CoclaService(self.root, Config(send_timeout_seconds=10), self.fake)
         self.session = self.service.start_session("reviewer", self.root)
+        self.codex_home = patch.dict(os.environ, {"CODEX_HOME": str(self.root / "codex-home")})
+        self.codex_home.start()
 
     def tearDown(self):
+        self.codex_home.stop()
         self.temp.cleanup()
 
     def _write_result(self, prompt, *, job_id=None):
@@ -281,6 +284,58 @@ class ServiceTests(unittest.TestCase):
         self.service.config.codex_worker_args = ["-c", "projects={}"]  # the owner's wins
         self.service.start_session("codex-own", repo, agent="codex")
         self.assertEqual(sum(arg.startswith("projects") for arg in self.fake.started[-1][2]), 1)
+
+    def test_codex_trust_reads_back_as_toml_for_unusual_paths_and_keeps_the_owner_entries(self):
+        config = self.root / "codex-home" / "config.toml"
+        config.parent.mkdir()
+        config.write_text('[projects."/elsewhere"]\ntrust_level = "trusted"\n', encoding="utf-8")
+        for name in ('quo"te', "back\\slash", "日本語", "絵文字😀"):
+            folder = self.root / name
+            folder.mkdir()
+            projects = tomllib.loads(_codex_trust(folder, config))["projects"]
+            self.assertEqual(projects[str(folder.resolve())], {"trust_level": "trusted"})
+            self.assertEqual(projects["/elsewhere"], {"trust_level": "trusted"})
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_codex_directory_the_owner_did_not_trust_gets_no_override(self, which):
+        config = self.root / "codex-home" / "config.toml"
+        config.parent.mkdir()
+        config.write_text(f'[projects.{json.dumps(str(self.root.resolve()))}]\ntrust_level = "untrusted"\n')
+        self.assertIsNone(_codex_trust(self.root, config))
+        self.service.start_session("codex-untrusted", self.root, agent="codex")
+        self.assertFalse(any(arg.startswith("projects") for arg in self.fake.started[-1][2]))
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_codex_owner_projects_in_one_argument_wins(self, which):
+        self.service.config.codex_worker_args = ["-cprojects={}"]
+        self.service.start_session("codex-joined", self.root, agent="codex")
+        self.assertEqual(sum("projects" in arg for arg in self.fake.started[-1][2]), 1)
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_dialog_text_is_ignored_while_the_status_is_known(self, which):
+        session = self.service.start_session("muse-known", self.root, agent="muse")
+        self.fake.terminals[session["terminal"]]["status"] = {"app": "muse", "state": "working"}
+        self.fake.read = lambda t: {"text": "Review plugin hooks\n3. Continue without trusting"}
+        self.fake.keys = lambda *a: self.fail("pressed a key while the status was known")
+        with self.assertRaises(CoclaError) as caught:
+            self.service.delegate("muse-known", "review", "Review this")
+        self.assertEqual(caught.exception.code, "not_ready")
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_still_without_status_after_esc_fails_closed(self, which):
+        session = self.service.start_session("muse-stuck", self.root, agent="muse")
+        self.fake.terminals[session["terminal"]]["status"] = None
+        self.fake.read = lambda t: {"text": "Review plugin hooks\n3. Continue without trusting"}
+        self.fake.keys = lambda *a: None
+        with patch.object(self.service, "_decline_muse_hooks", wraps=lambda t: CoclaService._decline_muse_hooks(self.service, t, wait=0)):
+            with self.assertRaises(CoclaError) as caught:
+                self.service.delegate("muse-stuck", "review", "Review this")
+        self.assertEqual(caught.exception.code, "agent_status_unavailable")
+
+    def test_muse_dialog_quoted_in_earlier_output_is_not_answered(self):
+        self.fake.read = lambda t: {"text": "Review plugin hooks / Continue without trusting\n" + "later line\n" * 20}
+        self.fake.keys = lambda *a: self.fail("answered a dialog that is no longer on screen")
+        self.assertFalse(self.service._decline_muse_hooks(self.session["terminal"], wait=0))
 
     @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
     def test_muse_hook_dialog_is_declined_and_the_job_goes_ahead(self, which):

@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+import tomllib
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -64,16 +65,54 @@ def _codex_sandbox(args: list[str]) -> str | None:
     return None
 
 
-def _codex_trust(cwd: Path) -> str:
+def _toml_value(value) -> str | None:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)  # TOML refuses \ud83d-style surrogate escapes
+    return None
+
+
+def _codex_trust(cwd: Path, config: Path | None = None) -> str | None:
     """`projects=...` trusting CWD and its main checkout for this run only (Codex resolves a
-    worktree's trust to the repository root); nothing is written to the owner's config."""
+    worktree's trust to the repository root); nothing is written to the owner's config. The
+    override replaces the whole table, so the owner's entries are carried over, and a directory
+    the owner marked anything but trusted gets no override at all (None)."""
     dirs = [Path(cwd).resolve()]
     try:
         dirs.append(gitguard.main_checkout(Path(cwd)))
     except CoclaError:
         pass  # not a git checkout: the directory itself is enough
-    tables = ", ".join(f'{json.dumps(str(d))}={{trust_level="trusted"}}' for d in dict.fromkeys(dirs))
-    return f"projects={{{tables}}}"
+    path = config or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    try:
+        projects = tomllib.loads(path.read_text(encoding="utf-8")).get("projects", {})
+    except FileNotFoundError:
+        projects = {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None  # cannot see the owner's choices: do not override them
+    if not isinstance(projects, dict):
+        return None
+    tables = {key: dict(value) for key, value in projects.items() if isinstance(value, dict)}
+    for d in dict.fromkeys(str(d) for d in dirs):
+        level = tables.get(d, {}).get("trust_level")
+        if level is not None and level != "trusted":
+            return None
+        tables.setdefault(d, {})["trust_level"] = "trusted"
+    entries = []
+    for key, value in tables.items():
+        fields = [f"{name}={v}" for name, raw in value.items() if (v := _toml_value(raw)) is not None]
+        entries.append(f"{json.dumps(key, ensure_ascii=False)}={{{', '.join(fields)}}}")
+    return f"projects={{{', '.join(entries)}}}"
+
+
+def _names_projects(arg: str) -> bool:
+    """Whether ARG sets Codex's projects table: projects=..., -cprojects=..., --config=projects=..."""
+    for prefix in ("--config=", "-c"):
+        if arg.startswith(prefix):
+            return arg.removeprefix(prefix).startswith("projects")
+    return arg.startswith("projects")
 
 
 # Muse Code's startup dialog for plugin hooks that are new or changed since the owner approved them.
@@ -160,8 +199,9 @@ class CoclaService:
                 extra_args.extend(["--sandbox", "workspace-write"])
             extra_args.extend([spec.writable_dir_flag, str(self.jobs)])
         extra_args.extend(arg for arg in spec.trust_args if arg not in extra_args)
-        if spec.trust_by_config and not any(arg.startswith("projects") for arg in extra_args):
-            extra_args.extend(["-c", _codex_trust(cwd)])
+        if spec.trust_by_config and not any(_names_projects(arg) for arg in extra_args):
+            if trust := _codex_trust(cwd):
+                extra_args.extend(["-c", trust])
         if spec.quiet_args and not any(spec.quiet_args[-1].split("=")[0] in arg for arg in extra_args):
             extra_args.extend(spec.quiet_args)
         if observe:
@@ -309,20 +349,25 @@ class CoclaService:
     def _decline_muse_hooks(self, terminal: str, wait: float = 10) -> bool:
         """Answer Muse Code's plugin-hook dialog with Esc (continue without trusting) and wait for
         the worker to settle. Declining is the safe answer: hooks stay off, and trusting them stays
-        the owner's call (`muse plugins approve`)."""
+        the owner's call (`muse plugins approve`). Only the screen's last lines count, where the
+        dialog sits, so earlier output that quotes it does not."""
         try:
-            text = str(self.hc.read(terminal).get("text", ""))[-2000:]
+            lines = [line for line in str(self.hc.read(terminal).get("text", "")).splitlines() if line.strip()]
         except CoclaError:
             return False
-        if not all(marker in text for marker in MUSE_HOOK_DIALOG):
+        tail = "\n".join(lines[-12:])
+        if not all(marker in tail for marker in MUSE_HOOK_DIALOG):
             return False
-        self.hc.keys(terminal, "esc")
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            status = self.hc.get(terminal).get("status")
-            if (status.get("state") if isinstance(status, dict) else status) in {"idle", "done"}:
-                break
-            time.sleep(0.5)
+        try:
+            self.hc.keys(terminal, "esc")
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                status = self.hc.get(terminal).get("status")
+                if (status.get("state") if isinstance(status, dict) else status) in {"idle", "done"}:
+                    break
+                time.sleep(0.5)
+        except CoclaError:
+            pass  # the caller reads the status again and fails closed if it is still missing
         return True
 
     def _core_generation(self) -> dict:
