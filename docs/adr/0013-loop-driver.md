@@ -61,6 +61,7 @@
     作業ツリーがその job の検査のあとで変わっていて（遅れた書き込み、増えたファイルなど）`continue_mismatch` で断られたら、その変更は job のものと言えないので、作業ツリーを戻して指摘つきの新しい implement を送る。試行回数は増やさない（0.7.13）。以前は `failed` で止まっていた（ooxml-rs m1u5・m1u9）。worker の答えのディレクトリ `.herdr-cocla-<job>/`（timeout した job が残すことがある）は、`info/exclude` に入れて Git の検査から外す。
 - rate_limit / trust_prompt / sandbox → targets の次の AI に回す。
   - Muse Code の「Review plugin hooks」ダイアログ（plugin の hook が新しいか変わったとき）は trust_prompt にしない。herdr-cocla が起動した worker の画面の末尾がこのダイアログなら Esc（Continue without trusting）で進める（0.7.16）。hook は承認しないので、その worker では動かず、承認の保存もしない（「Trust all and continue」は worker のディレクトリに限らず全 Muse セッションの承認を保存するため選ばない）。サインインや更新など他のダイアログはこれまでどおり trust_prompt でオーナーに回す。ooxml-rs の du7・du8・m2u3 はこの修正を入れる前の 0.7.15 で止まっていた。
+  - Codex の「Hooks need review」ダイアログも同じ扱いにする（0.7.17）。Esc（Continue without trusting）で進め、hook はその worker では動かない。ディレクトリの信頼確認は起動時の `-c projects=...` で出ないので、Codex の trust_prompt はこのダイアログだった（ooxml-rs du13 の review が 3 回止まった）。
 - broker が死んで依頼を取り下げられなかったとき（ジョブが走ったかもしれない）は、二重実行を避けて blocked_owner にする。submit の応答が読めなかったときも同じ。
 - その他の retryable → 同じ AI でやり直す。
   - その前に、worktree を `git reset --hard` と `git clean -fd` で戻す。この worktree はループ専用。そのフォルダが独立した worktree でなければ（親のチェックアウトを巻き込むので）戻さずに failed にする。

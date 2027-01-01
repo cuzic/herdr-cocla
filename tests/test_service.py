@@ -340,7 +340,7 @@ class ServiceTests(unittest.TestCase):
         self.fake.terminals[session["terminal"]]["status"] = None
         self.fake.read = lambda t: {"text": "Review plugin hooks\n3. Continue without trusting"}
         self.fake.keys = lambda *a: None
-        with patch.object(self.service, "_decline_muse_hooks", wraps=lambda t: CoclaService._decline_muse_hooks(self.service, t, wait=0)):
+        with patch.object(self.service, "_decline_hooks", wraps=lambda t, a: CoclaService._decline_hooks(self.service, t, a, wait=0)):
             with self.assertRaises(CoclaError) as caught:
                 self.service.delegate("muse-stuck", "review", "Review this")
         self.assertEqual(caught.exception.code, "agent_status_unavailable")
@@ -348,7 +348,7 @@ class ServiceTests(unittest.TestCase):
     def test_muse_dialog_quoted_in_earlier_output_is_not_answered(self):
         self.fake.read = lambda t: {"text": "Review plugin hooks / Continue without trusting\n" + "later line\n" * 20}
         self.fake.keys = lambda *a: self.fail("answered a dialog that is no longer on screen")
-        self.assertFalse(self.service._decline_muse_hooks(self.session["terminal"], wait=0))
+        self.assertFalse(self.service._decline_hooks(self.session["terminal"], "muse", wait=0))
 
     @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
     def test_muse_hook_dialog_is_declined_and_the_job_goes_ahead(self, which):
@@ -386,6 +386,36 @@ class ServiceTests(unittest.TestCase):
         self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
         self.assertTrue(self.service.delegate("muse-loop", "review", "Review this")["ok"])
         self.assertEqual(pressed, [("esc",)])  # never Enter: "Trust all" would save trust for every Muse session
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_codex_hook_dialog_is_declined_and_the_job_goes_ahead(self, which):
+        # `hc read` of the Codex 0.180.0 review worker that stopped ooxml-rs du13 (trust_prompt).
+        screen = ("  Hooks need review\n  3 hooks are new or changed.\n"
+                  "  Hooks can run outside the sandbox after you trust them.\n\n\n"
+                  "\u203a 1. Review hooks\n  2. Trust all and continue\n"
+                  "  3. Continue without trusting (hooks won't run)\n\n  enter confirm \u00b7 esc skip\n" + "\n" * 90)
+        session = self.service.start_session("codex-hooks", self.root, agent="codex")
+        self.fake.terminals[session["terminal"]]["status"] = None
+        self.fake.read = lambda t: {"text": screen}
+        pressed = []
+
+        def keys(t, *k):
+            pressed.append(k)
+            self.fake.terminals[t]["status"] = {"app": "codex", "state": "idle"}
+        self.fake.keys = keys
+        self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
+        self.assertTrue(self.service.delegate("codex-hooks", "review", "Review this")["ok"])
+        self.assertEqual(pressed, [("esc",)])  # never Enter: "Trust all" would trust them for every session
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_hook_dialog_on_a_codex_worker_is_not_answered(self, which):
+        session = self.service.start_session("codex-other", self.root, agent="codex")
+        self.fake.terminals[session["terminal"]]["status"] = None
+        self.fake.read = lambda t: {"text": "Review plugin hooks\n3. Continue without trusting"}
+        self.fake.keys = lambda *a: self.fail("answered another agent's dialog")
+        with self.assertRaises(CoclaError) as caught:
+            self.service.delegate("codex-other", "review", "Review this")
+        self.assertEqual(caught.exception.code, "agent_status_unavailable")
 
     @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
     def test_unknown_muse_dialogs_are_not_answered(self, which):
