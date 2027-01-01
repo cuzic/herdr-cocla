@@ -124,8 +124,11 @@ def _names_projects(arg: str) -> bool:
     return arg.startswith("projects")
 
 
-# Muse Code's startup dialog for plugin hooks that are new or changed since the owner approved them.
-MUSE_HOOK_DIALOG = ("Review plugin hooks", "Continue without trusting")
+# Startup dialogs for hooks that are new or changed since the owner approved them, by agent.
+HOOK_DIALOGS = {
+    "muse": ("Review plugin hooks", "Continue without trusting"),
+    "codex": ("Hooks need review", "Continue without trusting"),
+}
 
 
 class CoclaService:
@@ -355,17 +358,17 @@ class CoclaService:
             raise CoclaError("invalid_job_id", "job ID must be a UUID") from exc
         return self.jobs / canonical
 
-    def _decline_muse_hooks(self, terminal: str, wait: float = 10) -> bool:
-        """Answer Muse Code's plugin-hook dialog with Esc (continue without trusting) and wait for
-        the worker to settle. Declining is the safe answer: hooks stay off, and trusting them stays
-        the owner's call (`muse plugins approve`). Only the screen's last lines count, where the
+    def _decline_hooks(self, terminal: str, agent: str, wait: float = 10) -> bool:
+        """Answer the agent's hook-review dialog (HOOK_DIALOGS) with Esc (continue without trusting)
+        and wait for the worker to settle. Declining is the safe answer: hooks stay off for this
+        worker, and trusting them stays the owner's call. Only the screen's last lines count, where the
         dialog sits, so earlier output that quotes it does not."""
         try:
             lines = [line for line in str(self.hc.read(terminal).get("text", "")).splitlines() if line.strip()]
         except CoclaError:
             return False
         tail = "\n".join(lines[-12:])
-        if not all(marker in tail for marker in MUSE_HOOK_DIALOG):
+        if not all(marker in tail for marker in HOOK_DIALOGS[agent]):
             return False
         try:
             self.hc.keys(terminal, "esc")
@@ -722,7 +725,7 @@ Do not include credentials, hidden reasoning, or OAuth/session data. Writing res
                     "agent_mismatch", f"session {session_name} expected {spec.display}, but the terminal runs {app}",
                     details={"job_id": job_id, "terminal": terminal},
                 )
-            if not semantic_state and spec.name == "muse" and self._decline_muse_hooks(terminal):
+            if not semantic_state and spec.name in HOOK_DIALOGS and self._decline_hooks(terminal, spec.name):
                 terminal_state = self.hc.get(terminal)
                 semantic = terminal_state.get("status")
                 semantic_state = semantic.get("state") if isinstance(semantic, dict) else semantic
