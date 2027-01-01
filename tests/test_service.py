@@ -367,6 +367,45 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.fake.pressed, (terminal, ("esc",)))
 
     @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_muse_hook_dialog_as_a_loop_worker_showed_it_is_declined(self, which):
+        # `hc read` of a Muse Code 1.5.5 loop worker that stopped here (trust_prompt), blank rows included.
+        screen = ("Review plugin hooks\n4 new or changed hooks need your trust.\n"
+                  "Hooks run commands on your machine when their event matches.\n"
+                  "Approval follows the declaration, including after script updates.\n" + "\n" * 11 +
+                  "\u27e9 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\n"
+                  "Up/Down to choose, Enter to confirm. Esc continues without trusting.\n" + "\n" * 90)
+        session = self.service.start_session("muse-loop", self.root, agent="muse")
+        self.fake.terminals[session["terminal"]]["status"] = None
+        self.fake.read = lambda t: {"text": screen}
+        pressed = []
+
+        def keys(t, *k):
+            pressed.append(k)
+            self.fake.terminals[t]["status"] = {"app": "muse", "state": "idle"}
+        self.fake.keys = keys
+        self.fake.on_send = lambda terminal, prompt, count: self._write_result(prompt)
+        self.assertTrue(self.service.delegate("muse-loop", "review", "Review this")["ok"])
+        self.assertEqual(pressed, [("esc",)])  # never Enter: "Trust all" would save trust for every Muse session
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
+    def test_unknown_muse_dialogs_are_not_answered(self, which):
+        screens = {
+            "sign-in": "Sign in to Muse Code\n1. Sign in with browser\n2. Use an API key\nEsc to quit",
+            "update": "Muse Code 1.6.0 is available\n1. Update now\n2. Skip\nEsc continues without updating",
+            "other trust": "Trust this folder?\n1. Trust\n2. Continue without trusting",
+        }
+        for kind, screen in screens.items():
+            with self.subTest(kind):
+                session = self.service.start_session(f"muse-{kind.replace(' ', '-')}", self.root, agent="muse")
+                self.fake.terminals[session["terminal"]]["status"] = None
+                self.fake.read = lambda t, screen=screen: {"text": screen}
+                self.fake.keys = lambda *a: self.fail(f"pressed a key at the {kind} screen")
+                with self.assertRaises(CoclaError) as caught:
+                    self.service.delegate(session["name"], "review", "Review this")
+                self.assertEqual(caught.exception.code, "agent_status_unavailable")
+                self.assertIn(screen, caught.exception.details["screen_untrusted"])  # shown to the owner
+
+    @patch("herdr_cocla.service.shutil.which", side_effect=lambda name, **kw: f"/opt/bin/{name}")
     def test_other_muse_startup_screens_still_fail_closed(self, which):
         session = self.service.start_session("muse-other", self.root, agent="muse")
         self.fake.terminals[session["terminal"]]["status"] = None
