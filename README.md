@@ -122,7 +122,9 @@ Notes:
   sandbox, `--sandbox workspace-write`. `--sandbox read-only` is refused because
   Codex then exits on `--add-dir`. It also adds `-c check_for_update_on_startup=false`, so an
   update notice does not stop a worker at startup; `codex_worker_args` naming that key wins.
-  Other dialogs that need the owner's decision, such as "Hooks need review", are never answered:
+  Codex's "Hooks need review" dialog is answered with Esc (continue without trusting), so the
+  hooks do not run in that worker and approving them stays the owner's call.
+  Other dialogs that need the owner's decision, such as sign-in, are never answered:
   the job fails with `trust_prompt`, and the loop writes the worker's screen to
   `.loop/owner-inbox.md` and moves on to the next target.
 - Muse Code writes `result.json` through its own approval policy. If it asks for
